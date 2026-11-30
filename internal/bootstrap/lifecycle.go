@@ -38,9 +38,12 @@ type Application struct {
 	server          adapter.HTTPAdapter
 	listener        *managedHTTPListener
 	wsRuntime       *ws.Runtime
+	wsSender        *ws.Sender
 	consumers       []consumerRuntime
 	transports      []core.CustomTransport
 	publishers      []publisherCloser
+	shutdownHooks   []func(context.Context) error
+	stopPublishing  func()
 	closeOnce       sync.Once
 	closeDone       chan struct{}
 	closeErr        error
@@ -71,7 +74,7 @@ func (a *Application) Close(ctx context.Context) error {
 		if a.server != nil {
 			a.server.StopAccepting()
 		}
-		go a.closeResources()
+		go a.closeResources(time.Now().Add(a.shutdownTimeout()))
 	})
 	select {
 	case <-a.closeDone:
@@ -86,13 +89,16 @@ func (a *Application) Close(ctx context.Context) error {
 	}
 }
 
-func (a *Application) closeResources() {
+func (a *Application) closeResources(deadline time.Time) {
 	defer close(a.closeDone)
 	step := func(name string, close func() error) {
 		if err := closeResource(name, close); err != nil {
 			a.closeErr = errors.Join(a.closeErr, err)
 			log.Printf("[Bootstrap] %v", err)
 		}
+	}
+	if a.wsSender != nil {
+		a.wsSender.Close()
 	}
 	if a.wsRuntime != nil {
 		step("WebSocket runtime", func() error { a.wsRuntime.Stop(); return nil })
@@ -112,6 +118,16 @@ func (a *Application) closeResources() {
 	for i := len(a.transports) - 1; i >= 0; i-- {
 		transport := a.transports[i]
 		step("custom transport", func() error { return transport.Stop(ctx) })
+	}
+	if len(a.shutdownHooks) > 0 {
+		hookCtx, cancelHooks := context.WithDeadline(context.Background(), deadline)
+		defer cancelHooks()
+		for index, hook := range a.shutdownHooks {
+			step(fmt.Sprintf("shutdown hook[%d]", index), func() error { return hook(hookCtx) })
+		}
+	}
+	if a.stopPublishing != nil {
+		a.stopPublishing()
 	}
 	for i := len(a.publishers) - 1; i >= 0; i-- {
 		publisher := a.publishers[i]
