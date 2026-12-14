@@ -30,6 +30,17 @@ This prints the branch setup plan. Applying repository configuration is a separa
 
 After a source PR is merged into Preview and source CI succeeds, use the Publish Preview workflow with its full source SHA and a new version. Complete Core Release Combination then validates the published core and selected platforms. RC and stable promotion use the verified prior-stage manifest, required observation periods and target-branch checks. An override reason must be recorded when an authorized observation-period override is used.
 
+### Direct core promotion
+
+Before the first Preview, set the three core tags in the policy. Keep the same seven platform tags across all channels. Set the managed example and test modules to the target stable version once with `go run ./scripts/release/workspace pin --channel stable --apply`. Commit that change with the version preparation. Do not run tidy against an unpublished version.
+
+1. Once Preview verification and observation are complete, merge a PR from `preview` into `rc` using a merge commit. Run Publish Rc and then Complete Core Release Combination for the RC tag.
+2. After RC verification and observation, merge a PR from `rc` into `main` using a merge commit. Run Publish Stable with the verified RC tag. Run Complete Core Release Combination for the resulting stable tag. Approve each stable environment request separately.
+
+Neither promotion requires a pin commit or a promotion branch. The merge must retain the candidate tree and use the verified commit as its second parent. A read-only Branch Flow check evaluates the base branch policy. Invalid directions fail the required check and leave the PR open.
+
+CI verifies the committed stable requirements before applying the target channel to a disposable checkout. The generated requirements become the baseline for detecting unexpected module edits. The isolated consumer still verifies the actual public versions. Running `workspace prepare` without `--apply` leaves module files untouched.
+
 A notification failure after tag creation does not authorize recreating the tag. The shared [Discord action](discord-tag.md) reports tag creation separately from completion and deployment.
 
 ## Evidence and examples
