@@ -23,6 +23,7 @@ import (
 	"github.com/NARUBROWN/spine/pkg/event/publish"
 	"github.com/NARUBROWN/spine/pkg/httpx"
 	"github.com/NARUBROWN/spine/pkg/input"
+	handlerspine "github.com/NARUBROWN/spine/pkg/spine"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/segmentio/kafka-go"
 )
@@ -30,32 +31,29 @@ import (
 type liveEventInput struct {
 	ID string `json:"id"`
 }
-type liveDomainEvent struct {
-	ID    string `json:"id"`
-	topic string
+type liveEventHTTPController struct {
+	topic     string
+	publisher publish.Publisher
 }
 
-func (e liveDomainEvent) Name() string        { return e.topic }
-func (liveDomainEvent) OccurredAt() time.Time { return time.Now() }
-
-type liveEventHTTPController struct{ topic string }
-
-func (c *liveEventHTTPController) Emit(ctx context.Context, body input.Body[liveEventInput]) httpx.Response[string] {
-	publish.Event(ctx, liveDomainEvent{ID: body.ID, topic: c.topic})
-	return httpx.Response[string]{Body: "accepted"}
+func (c *liveEventHTTPController) Emit(ctx context.Context, body input.Body[liveEventInput]) (httpx.Response[string], error) {
+	if err := c.publisher.Event(ctx, c.topic, publish.Fields{"id": body.ID}); err != nil {
+		return httpx.Response[string]{}, err
+	}
+	return httpx.Response[string]{Body: "accepted"}, nil
 }
 
 type liveEventWorker struct {
-	topic    string
-	attempts *atomic.Int32
+	publisher publish.Publisher
+	topic     string
+	attempts  *atomic.Int32
 }
 
-func (c *liveEventWorker) Handle(ctx context.Context, input liveEventInput) error {
+func (c *liveEventWorker) Handle(ctx handlerspine.EventCtx, input liveEventInput) error {
 	if c.attempts.Add(1) == 1 {
 		return errors.New("fail the first delivery")
 	}
-	publish.Event(ctx, liveDomainEvent{ID: input.ID, topic: c.topic})
-	return nil
+	return c.publisher.Event(ctx, c.topic, publish.Fields{"id": input.ID})
 }
 
 // readyEventFactory는 공개 계약만으로 초기 구독 준비 완료를 관찰합니다.
@@ -97,7 +95,7 @@ func TestAppEventLive_HTTPToBrokerWorkerAndResult(t *testing.T) {
 				}
 				defer conn.DeleteTopics(inputTopic, outputTopic)
 				makeFactory = func(consume, publish bool, group string) (eventadapter.Factory, error) {
-					return kafkaplatform.NewFactory(kafkaplatform.Config{Brokers: []string{broker}, Consume: consume, Publish: publish, GroupID: group, AllowInsecureTransport: true})
+					return kafkaplatform.NewFactory(kafkaplatform.Config{Brokers: []string{broker}, Consume: consume, Publish: publish, PublishDestinations: testDestinations{inputTopic, outputTopic}, GroupID: group, AllowInsecureTransport: true})
 				}
 			} else {
 				conn, err := amqp.Dial(address)
@@ -113,7 +111,7 @@ func TestAppEventLive_HTTPToBrokerWorkerAndResult(t *testing.T) {
 				defer ch.QueueDelete(inputTopic, false, false, false)
 				defer ch.QueueDelete(outputTopic, false, false, false)
 				makeFactory = func(consume, publish bool, _ string) (eventadapter.Factory, error) {
-					return rabbitmqplatform.NewFactory(rabbitmqplatform.Config{URL: address, Exchange: name, Consume: consume, Publish: publish, AllowInsecureTransport: true, FailurePolicy: rabbitmqplatform.FailureRequeue})
+					return rabbitmqplatform.NewFactory(rabbitmqplatform.Config{URL: address, Exchange: name, Consume: consume, Publish: publish, PublishDestinations: testDestinations{inputTopic, outputTopic}, AllowInsecureTransport: true, FailurePolicy: rabbitmqplatform.FailureRequeue})
 				}
 			}
 			factory := func(consume, publish bool, group string) eventadapter.Factory {
@@ -131,7 +129,9 @@ func TestAppEventLive_HTTPToBrokerWorkerAndResult(t *testing.T) {
 			var attempts atomic.Int32
 			workerFactory := &readyEventFactory{Factory: factory(true, true, name+".worker"), ready: make(chan struct{})}
 			worker := spine.New(spine.WithEventAdapter("events", workerFactory, spine.WithEventConsumerRetry(boot.ConsumerRetryOptions{InitialDelay: 10 * time.Millisecond, MaxDelay: 100 * time.Millisecond, MaxAttempts: 3})))
-			worker.Constructor(func() *liveEventWorker { return &liveEventWorker{topic: outputTopic, attempts: &attempts} })
+			worker.Constructor(func(publisher publish.Publisher) *liveEventWorker {
+				return &liveEventWorker{topic: outputTopic, attempts: &attempts, publisher: publisher}
+			})
 			if err := worker.Consumers().Register(inputTopic, (*liveEventWorker).Handle); err != nil {
 				t.Fatal(err)
 			}
@@ -155,7 +155,9 @@ func TestAppEventLive_HTTPToBrokerWorkerAndResult(t *testing.T) {
 			}()
 
 			sender := spine.New(echoplatform.Option(), spine.WithEventAdapter("events", factory(false, true, "")))
-			sender.Constructor(func() *liveEventHTTPController { return &liveEventHTTPController{topic: inputTopic} })
+			sender.Constructor(func(publisher publish.Publisher) *liveEventHTTPController {
+				return &liveEventHTTPController{topic: inputTopic, publisher: publisher}
+			})
 			sender.Route(http.MethodPost, "/events", (*liveEventHTTPController).Emit)
 			prepared, err := sender.Prepare(ctx, boot.Options{HTTP: &boot.HTTPOptions{}})
 			if err != nil {
@@ -217,3 +219,7 @@ func TestAppEventLive_HTTPToBrokerWorkerAndResult(t *testing.T) {
 		})
 	}
 }
+
+type testDestinations []string
+
+func (d testDestinations) PublishDestinations() []string { return d }
