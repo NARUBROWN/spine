@@ -70,7 +70,12 @@ runs:
       shell: bash
       env:
         PUBLISHED: ${{ inputs.published }}
+        CHANNEL_REF: ${{ inputs.ref }}
       run: |
         args=()
         if [ "$PUBLISHED" = true ]; then args+=(--published); fi
-        go -C spine run ./scripts/release/workspace prepare --root . --output "$RUNNER_TEMP/spine-contracts/go.work" "${args[@]}"
+        # Use only the runner checkout. Record the generated module files as the
+        # baseline for the later check that Go did not rewrite dependencies.
+        git -C spine diff --exit-code HEAD -- ':(glob)**/go.mod'
+        go -C spine run ./scripts/release/workspace prepare --root . --ref "$CHANNEL_REF" --apply --output "$RUNNER_TEMP/spine-contracts/go.work" "${args[@]}"
+        git -C spine add -u -- ':(glob)**/go.mod'

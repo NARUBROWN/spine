@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,31 @@ func pinnedVersion(s selection, module string) string {
 		return s.Core
 	}
 	return s.Modules[module]
+}
+
+// Core source trees are identical across channels. Only disposable CI checkouts
+// use candidate versions. Standalone platforms retain their own channel pins.
+func checkSourceModule(root string, p policy, channel string) error {
+	if p.Kind == "core" {
+		if !maps.Equal(p.Channels[channel].Modules, p.Channels["stable"].Modules) {
+			return errors.New("Platform tags cannot change during core promotion. Publish a new Preview.")
+		}
+		channel = "stable"
+	}
+	return checkModule(root, p, channel)
+}
+
+func applyWorkspaceChannel(root string, p policy, channel string) error {
+	if err := checkSourceModule(root, p, channel); err != nil {
+		return err
+	}
+	if p.Kind != "core" || channel == "stable" {
+		return nil
+	}
+	if err := pin(root, p, channel, true, false, io.Discard); err != nil {
+		return err
+	}
+	return checkModule(root, p, channel)
 }
 
 func checkModule(root string, p policy, channel string) error {
