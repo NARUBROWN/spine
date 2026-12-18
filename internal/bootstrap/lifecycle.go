@@ -96,6 +96,8 @@ const (
 	shutdownWeightTransports    = 3
 	shutdownWeightShutdownHooks = 3
 	shutdownWeightPublishers    = 1
+
+	maxPublisherOnlyShutdownReserve = 500 * time.Millisecond
 )
 
 func (a *Application) shutdownTotalWeight() int {
@@ -130,6 +132,14 @@ func shutdownPhaseDeadline(deadline time.Time, phaseWeight, remainingWeight int)
 		return deadline
 	}
 	share := time.Duration(int64(remaining) * int64(phaseWeight) / int64(remainingWeight))
+	// Publisher-only tail cleanup needs a bounded reserve rather than taking a
+	// multi-second slice away from a long HTTP or Kafka consumer drain.
+	if remainingWeight-phaseWeight == shutdownWeightPublishers {
+		reserve := remaining - share
+		if reserve > maxPublisherOnlyShutdownReserve {
+			share = remaining - maxPublisherOnlyShutdownReserve
+		}
+	}
 	if share <= 0 {
 		return deadline
 	}
