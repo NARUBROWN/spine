@@ -89,6 +89,71 @@ func (a *Application) Close(ctx context.Context) error {
 	}
 }
 
+const (
+	shutdownWeightWebSocket     = 2
+	shutdownWeightHTTP          = 4
+	shutdownWeightConsumers     = 4
+	shutdownWeightTransports    = 3
+	shutdownWeightShutdownHooks = 3
+	shutdownWeightPublishers    = 1
+
+	maxPublisherOnlyShutdownReserve = 500 * time.Millisecond
+)
+
+func (a *Application) shutdownTotalWeight() int {
+	total := 0
+	if a.wsRuntime != nil {
+		total += shutdownWeightWebSocket
+	}
+	if a.server != nil {
+		total += shutdownWeightHTTP
+	}
+	if len(a.consumers) > 0 {
+		total += shutdownWeightConsumers
+	}
+	if len(a.transports) > 0 {
+		total += shutdownWeightTransports
+	}
+	if len(a.shutdownHooks) > 0 {
+		total += shutdownWeightShutdownHooks
+	}
+	if len(a.publishers) > 0 {
+		total += shutdownWeightPublishers
+	}
+	return total
+}
+
+func shutdownPhaseDeadline(deadline time.Time, phaseWeight, remainingWeight int) time.Time {
+	if remainingWeight <= phaseWeight || phaseWeight <= 0 {
+		return deadline
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return deadline
+	}
+	share := time.Duration(int64(remaining) * int64(phaseWeight) / int64(remainingWeight))
+	// Publisher-only tail cleanup needs a bounded reserve rather than taking a
+	// multi-second slice away from a long HTTP or Kafka consumer drain.
+	if remainingWeight-phaseWeight == shutdownWeightPublishers {
+		reserve := remaining - share
+		if reserve > maxPublisherOnlyShutdownReserve {
+			share = remaining - maxPublisherOnlyShutdownReserve
+		}
+	}
+	if share <= 0 {
+		return deadline
+	}
+	phaseDeadline := time.Now().Add(share)
+	if phaseDeadline.After(deadline) {
+		return deadline
+	}
+	return phaseDeadline
+}
+
+func shutdownPhaseContext(deadline time.Time, phaseWeight, remainingWeight int) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), shutdownPhaseDeadline(deadline, phaseWeight, remainingWeight))
+}
+
 func (a *Application) closeResources(deadline time.Time) {
 	defer close(a.closeDone)
 	step := func(name string, close func() error) {
@@ -97,41 +162,66 @@ func (a *Application) closeResources(deadline time.Time) {
 			log.Printf("[Bootstrap] %v", err)
 		}
 	}
+	remainingWeight := a.shutdownTotalWeight()
 	if a.wsSender != nil {
 		a.wsSender.Close()
 	}
 	if a.wsRuntime != nil {
-		step("WebSocket runtime", func() error { a.wsRuntime.Stop(); return nil })
+		wsCtx, cancelWS := shutdownPhaseContext(deadline, shutdownWeightWebSocket, remainingWeight)
+		step("WebSocket runtime", func() error { return a.wsRuntime.StopContext(wsCtx) })
+		cancelWS()
+		remainingWeight -= shutdownWeightWebSocket
 	}
 	if a.server != nil {
-		step("HTTP adapter", func() error { return a.server.Shutdown(context.Background()) })
+		httpCtx, cancelHTTP := shutdownPhaseContext(deadline, shutdownWeightHTTP, remainingWeight)
+		step("HTTP adapter", func() error { return a.server.Shutdown(httpCtx) })
+		cancelHTTP()
+		remainingWeight -= shutdownWeightHTTP
 	}
 	if a.listener != nil {
 		step("HTTP listener", a.listener.Close)
 	}
-	for i := len(a.consumers) - 1; i >= 0; i-- {
-		runtime := a.consumers[i]
-		step(runtime.name+" consumer", runtime.runtime.Stop)
+	if len(a.consumers) > 0 {
+		phaseDeadline := shutdownPhaseDeadline(deadline, shutdownWeightConsumers, remainingWeight)
+		for i := len(a.consumers) - 1; i >= 0; i-- {
+			runtime := a.consumers[i]
+			consumerCtx, cancelConsumer := shutdownPhaseContext(phaseDeadline, 1, i+1)
+			step(runtime.name+" consumer", func() error { return runtime.runtime.StopContext(consumerCtx) })
+			cancelConsumer()
+		}
+		remainingWeight -= shutdownWeightConsumers
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), a.shutdownTimeout())
-	defer cancel()
-	for i := len(a.transports) - 1; i >= 0; i-- {
-		transport := a.transports[i]
-		step("custom transport", func() error { return transport.Stop(ctx) })
+	if len(a.transports) > 0 {
+		phaseDeadline := shutdownPhaseDeadline(deadline, shutdownWeightTransports, remainingWeight)
+		for i := len(a.transports) - 1; i >= 0; i-- {
+			transport := a.transports[i]
+			transportCtx, cancelTransport := shutdownPhaseContext(phaseDeadline, 1, i+1)
+			step("custom transport", func() error { return transport.Stop(transportCtx) })
+			cancelTransport()
+		}
+		remainingWeight -= shutdownWeightTransports
 	}
 	if len(a.shutdownHooks) > 0 {
-		hookCtx, cancelHooks := context.WithDeadline(context.Background(), deadline)
-		defer cancelHooks()
+		phaseDeadline := shutdownPhaseDeadline(deadline, shutdownWeightShutdownHooks, remainingWeight)
 		for index, hook := range a.shutdownHooks {
+			hookCtx, cancelHook := shutdownPhaseContext(phaseDeadline, 1, len(a.shutdownHooks)-index)
 			step(fmt.Sprintf("shutdown hook[%d]", index), func() error { return hook(hookCtx) })
+			cancelHook()
 		}
+		remainingWeight -= shutdownWeightShutdownHooks
 	}
 	if a.stopPublishing != nil {
 		a.stopPublishing()
 	}
-	for i := len(a.publishers) - 1; i >= 0; i-- {
-		publisher := a.publishers[i]
-		step(publisher.name+" publisher", func() error { return publisher.close(context.Background()) })
+	if len(a.publishers) > 0 {
+		phaseDeadline := shutdownPhaseDeadline(deadline, shutdownWeightPublishers, remainingWeight)
+		for i := len(a.publishers) - 1; i >= 0; i-- {
+			publisher := a.publishers[i]
+			pubCtx, cancelPub := shutdownPhaseContext(phaseDeadline, 1, i+1)
+			step(publisher.name+" publisher", func() error { return publisher.close(pubCtx) })
+			cancelPub()
+		}
+		remainingWeight -= shutdownWeightPublishers
 	}
 }
 

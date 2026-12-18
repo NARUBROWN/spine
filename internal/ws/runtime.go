@@ -52,6 +52,9 @@ type Runtime struct {
 	adapter           wsadapter.Adapter
 	options           normalizedWebSocketOptions
 	stopOnce          sync.Once
+	stopDone          chan struct{}
+	stopPanic         any
+	stopErr           error
 	ctx               context.Context
 	cancel            context.CancelFunc
 	// lifecycleMu는 HandleConn 등록과 Stop의 대기 시작을 직렬화합니다.
@@ -95,11 +98,22 @@ func (c *trackedConn) ping(timeout time.Duration) error {
 }
 
 func (c *trackedConn) writeClose(code int, reason string, timeout time.Duration) error {
-	if err := c.lock(context.Background()); err != nil {
+	return c.writeCloseContext(context.Background(), code, reason, timeout)
+}
+
+func (c *trackedConn) writeCloseContext(ctx context.Context, code int, reason string, timeout time.Duration) error {
+	if err := c.lock(ctx); err != nil {
 		return err
 	}
 	defer c.unlock()
-	return c.conn.WriteClose(code, reason, writeDeadline(timeout))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := writeDeadline(timeout)
+	if end, ok := ctx.Deadline(); ok && (deadline.IsZero() || end.Before(deadline)) {
+		deadline = end
+	}
+	return c.conn.WriteClose(code, reason, deadline)
 }
 
 func NewRuntime(handlerInvoker *invoker.Invoker, adapter wsadapter.Adapter, opts configuration.WebSocketOptions, interceptors []core.WebSocketInterceptor, upgradeInterceptors ...core.WebSocketUpgradeInterceptor) *Runtime {
@@ -362,10 +376,38 @@ func writeHandshakeRejection(w http.ResponseWriter, err error) {
 }
 
 func (r *Runtime) Stop() {
+	r.startStop(context.Background())
+	<-r.stopDone
+	if r.stopPanic != nil {
+		panic(r.stopPanic)
+	}
+}
+
+func (r *Runtime) StopContext(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("websocket stop context is nil")
+	}
+	r.startStop(ctx)
+	select {
+	case <-r.stopDone:
+		return r.stopErr
+	default:
+	}
+	select {
+	case <-r.stopDone:
+		return r.stopErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runtime) startStop(ctx context.Context) {
 	r.stopOnce.Do(func() {
 		r.lifecycleMu.Lock()
 		r.stopping = true
-		r.cancel()
+		if r.cancel != nil {
+			r.cancel()
+		}
 		r.sender.Close()
 		r.lifecycleMu.Unlock()
 
@@ -376,34 +418,62 @@ func (r *Runtime) Stop() {
 		}
 		r.connMu.Unlock()
 
-		var closing sync.WaitGroup
-		panics := make(chan any, len(conns))
-		for _, conn := range conns {
-			closing.Add(1)
-			go func(conn *trackedConn) {
-				defer closing.Done()
-				defer func() {
-					if value := recover(); value != nil {
-						panics <- value
-					}
-				}()
-				// WriteClose가 실패하거나 panic해도 자원 해제는 시도합니다.
-				defer conn.conn.Close()
-				_ = conn.writeClose(
-					wsadapter.CloseNormalClosure, "server shutting down",
-					r.options.WriteTimeout,
-				)
-			}(conn)
-		}
-		closing.Wait()
-		close(panics)
-		// 다른 연결의 정리까지 마친 뒤 기존 앱 cleanup recover 경계로 전달합니다.
-		for value := range panics {
-			panic(value)
+		r.stopDone = make(chan struct{})
+		closeCtx := context.Background()
+		cancelClose := func() {}
+		if ctx != nil {
+			if ctx.Err() != nil {
+				closeCtx, cancelClose = context.WithCancel(context.Background())
+				cancelClose()
+			} else if end, ok := ctx.Deadline(); ok {
+				closeCtx, cancelClose = context.WithDeadline(context.Background(), end)
+			}
 		}
 
-		r.handlers.Wait()
-		log.Printf("[WS] WebSocket runtime stopped")
+		go func() {
+			defer close(r.stopDone)
+			defer cancelClose()
+
+			var closing sync.WaitGroup
+			panics := make(chan any, len(conns))
+			for _, conn := range conns {
+				closing.Add(1)
+				go func(conn *trackedConn) {
+					defer closing.Done()
+					defer func() {
+						if value := recover(); value != nil {
+							panics <- value
+						}
+					}()
+					// WriteClose가 실패하거나 panic해도 자원 해제는 시도합니다.
+					defer conn.conn.Close()
+					if closeCtx.Err() == nil {
+						_ = conn.writeCloseContext(
+							closeCtx,
+							wsadapter.CloseNormalClosure, "server shutting down",
+							r.options.WriteTimeout,
+						)
+					}
+				}(conn)
+			}
+			closing.Wait()
+			close(panics)
+			var stopErr error
+			for value := range panics {
+				if r.stopPanic == nil {
+					r.stopPanic = value
+				}
+				if cause, ok := value.(error); ok {
+					stopErr = errors.Join(stopErr, fmt.Errorf("websocket connection cleanup panicked: %w", cause))
+				} else {
+					stopErr = errors.Join(stopErr, fmt.Errorf("websocket connection cleanup panicked: %v", value))
+				}
+			}
+			r.stopErr = stopErr
+
+			r.handlers.Wait()
+			log.Printf("[WS] WebSocket runtime stopped")
+		}()
 	})
 }
 
