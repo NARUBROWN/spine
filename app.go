@@ -144,6 +144,11 @@ func WithEventConsumerErrorHistory(policy boot.CleanupErrorHistoryOptions) Event
 	return func(options *boot.EventOptions) { options.ConsumerErrorHistory = policy }
 }
 
+// WithEventConsumerFailureHandler는 메시지 디코드, 검증, 실행, 패닉 실패 시 ACK/NACK 결정을 제어하는 핸들러를 설정합니다.
+func WithEventConsumerFailureHandler(handler boot.ConsumerFailureHandler) EventAdapterOption {
+	return func(options *boot.EventOptions) { options.ConsumerFailureHandler = handler }
+}
+
 // WithValidator는 모든 기본 DTO 리졸버가 사용할 검증기를 등록합니다.
 // 생략하면 검증하지 않으며, 명시적으로 등록한 nil은 앱 사전 검사에서 거부합니다.
 func WithValidator(validator validation.Validator) Option {

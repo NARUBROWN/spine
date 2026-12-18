@@ -219,3 +219,134 @@ func TestPublisherProviderIsReservedWithoutRunningConstructors(t *testing.T) {
 		}
 	}
 }
+
+type bootstrapFailureDTO struct {
+	ID string `json:"id"`
+}
+
+type bootstrapFailureController struct {
+	handled chan bootstrapFailureDTO
+}
+
+func (c *bootstrapFailureController) ConsumeDTO(dto bootstrapFailureDTO) error {
+	c.handled <- dto
+	return nil
+}
+
+type stubDelivery struct {
+	msg  eventadapter.Message
+	ack  func(context.Context) error
+	nack func(context.Context) error
+}
+
+func (d stubDelivery) Message() eventadapter.Message  { return d.msg }
+func (d stubDelivery) Ack(ctx context.Context) error  { return d.ack(ctx) }
+func (d stubDelivery) Nack(ctx context.Context) error { return d.nack(ctx) }
+
+type deliverySequenceReader struct {
+	deliveries []eventadapter.Delivery
+	reads      atomic.Int32
+	closes     atomic.Int32
+}
+
+func (r *deliverySequenceReader) Read(ctx context.Context) (eventadapter.Delivery, error) {
+	idx := int(r.reads.Add(1)) - 1
+	if idx < len(r.deliveries) {
+		return r.deliveries[idx], nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (r *deliverySequenceReader) Close(context.Context) error {
+	r.closes.Add(1)
+	return nil
+}
+
+func TestConsumerFailureHandlerWiresThroughValidatePrepareAndRun(t *testing.T) {
+	registry := consumer.NewRegistry()
+	if err := registry.Register("orders", (*bootstrapFailureController).ConsumeDTO); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &bootstrapFailureController{handled: make(chan bootstrapFailureDTO, 1)}
+
+	var acks, nacks, builds atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	poison := stubDelivery{
+		msg:  eventadapter.Message{EventName: "orders", Payload: []byte(`{invalid`), Metadata: map[string]string{"id": "bad"}},
+		ack:  func(context.Context) error { acks.Add(1); return nil },
+		nack: func(context.Context) error { nacks.Add(1); return eventadapter.ErrReaderInvalidated },
+	}
+	healthy := stubDelivery{
+		msg: eventadapter.Message{EventName: "orders", Payload: []byte(`{"id":"ok-1"}`)},
+		ack: func(context.Context) error {
+			acks.Add(1)
+			cancel()
+			return nil
+		},
+		nack: func(context.Context) error { nacks.Add(1); return eventadapter.ErrReaderInvalidated },
+	}
+	reader := &deliverySequenceReader{deliveries: []eventadapter.Delivery{poison, healthy}}
+	factory := eventFactoryStub{
+		consume: true,
+		reader: func(context.Context, eventadapter.Subscription) (eventadapter.Reader, error) {
+			builds.Add(1)
+			return reader, nil
+		},
+	}
+
+	failures := make(chan boot.ConsumerFailure, 1)
+	config := Config{
+		Constructors:     []any{func() *bootstrapFailureController { return ctrl }},
+		ConsumerRegistry: registry,
+		EventAdapters: []EventAdapterBinding{{
+			Name:    "events",
+			Factory: factory,
+			Options: boot.EventOptions{
+				ConsumerRetry: boot.ConsumerRetryOptions{MaxAttempts: 1},
+				ConsumerFailureHandler: func(_ context.Context, failure boot.ConsumerFailure) boot.ConsumerFailureAction {
+					failures <- failure
+					if failure.Kind == boot.ConsumerFailureDecode {
+						return boot.ConsumerFailureAck
+					}
+					return boot.ConsumerFailureNack
+				},
+			},
+		}},
+	}
+
+	if err := Validate(config); err != nil {
+		t.Fatalf("Validate failed with ConsumerFailureHandler configured: %v", err)
+	}
+
+	if err := RunContext(ctx, config); err != nil {
+		t.Fatalf("RunContext failed: %v", err)
+	}
+
+	select {
+	case failure := <-failures:
+		if failure.Kind != boot.ConsumerFailureDecode || failure.Topic != "orders" || failure.ConsecutiveFailures != 1 {
+			t.Fatalf("unexpected failure payload: %+v", failure)
+		}
+		if string(failure.Payload) != `{invalid` || failure.Metadata["id"] != "bad" {
+			t.Fatalf("unexpected failure message copy: payload=%q metadata=%v", failure.Payload, failure.Metadata)
+		}
+	default:
+		t.Fatal("ConsumerFailureHandler was not invoked")
+	}
+
+	select {
+	case dto := <-ctrl.handled:
+		if dto.ID != "ok-1" {
+			t.Fatalf("handled dto = %+v, want ok-1", dto)
+		}
+	default:
+		t.Fatal("healthy message after quarantined poison message was not handled")
+	}
+
+	if builds.Load() != 1 || acks.Load() != 2 || nacks.Load() != 0 {
+		t.Fatalf("builds=%d acks=%d nacks=%d, want 1, 2, 0", builds.Load(), acks.Load(), nacks.Load())
+	}
+}
