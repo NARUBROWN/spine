@@ -23,6 +23,7 @@ var (
 	ErrUnsupportedCapability = eventcontract.ErrUnsupportedCapability
 	ErrInvalidState          = eventcontract.ErrInvalidState
 	ErrReaderInvalidated     = eventcontract.ErrReaderInvalidated
+	ErrMessageRejected       = eventcontract.ErrMessageRejected
 )
 
 func ValidateFactory(factory Factory, required Requirements) error {

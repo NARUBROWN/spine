@@ -12,4 +12,7 @@ var (
 	// ErrReaderInvalidated는 같은 Reader에서 다음 메시지를 읽기 전에 닫고 다시 생성해야 함을 나타냅니다.
 	// Kafka에서 실패한 offset보다 높은 offset이 커밋되는 것을 막는 데 사용할 수 있습니다.
 	ErrReaderInvalidated = errors.New("event adapter reader invalidated")
+	// ErrMessageRejected는 목적지 오류, 크기 초과, 잘못된 메타데이터, 라우팅 불가 등 메시지 자체의 거부를 나타냅니다.
+	// 기반 연결이 정상인 오류를 이 값으로 감싸 반환하면 공유 Publisher가 닫히거나 재생성되지 않습니다.
+	ErrMessageRejected = errors.New("event adapter message rejected")
 )
