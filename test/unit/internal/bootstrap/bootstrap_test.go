@@ -587,9 +587,9 @@ func TestValidate_RejectsInvalidInterceptorScopeBeforeStartup(t *testing.T) {
 	}
 }
 
-func TestSpineVersionMatchesV076(t *testing.T) {
-	if spineVersion != "v0.7.6" {
-		t.Fatalf("runtime version = %q, want v0.7.6", spineVersion)
+func TestSpineVersionMatchesV077(t *testing.T) {
+	if spineVersion != "v0.7.7" {
+		t.Fatalf("runtime version = %q, want v0.7.7", spineVersion)
 	}
 }
 

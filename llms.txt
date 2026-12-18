@@ -1,6 +1,6 @@
 # Spine source documentation
 
-Spine is a Go backend framework with explicit request execution and independent platform contracts. This checkout targets v0.7.6 and extends the published v0.7.6-preview.1 source. Do not assume all branch APIs exist in that tag or in an installed older CLI.
+Spine is a Go backend framework with explicit request execution and independent platform contracts. This checkout targets v0.7.7 (preview candidate v0.7.7-preview.1) and extends the published v0.7.6 source. Do not assume all branch APIs exist in v0.7.6 or in an installed older CLI.
 
 Canonical English documentation: docs/README.md
 Korean originals and historical source: docs/ko/
