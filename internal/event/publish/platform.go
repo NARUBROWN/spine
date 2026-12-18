@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	eventadapter "github.com/NARUBROWN/spine/contract/event"
 	"github.com/NARUBROWN/spine/internal/configuration"
@@ -32,6 +33,18 @@ type PlatformPublisher struct {
 	closeDone      chan struct{}
 	closeErr       error
 	cleanupHistory cleanup.History
+	logger         atomic.Pointer[slog.Logger]
+}
+
+func (p *PlatformPublisher) SetLogger(logger *slog.Logger) {
+	p.logger.Store(logger)
+}
+
+func (p *PlatformPublisher) log() *slog.Logger {
+	if logger := p.logger.Load(); logger != nil {
+		return logger
+	}
+	return slog.Default()
 }
 
 type publisherCreation struct {
@@ -215,7 +228,7 @@ func (i *publisherInstance) startClose() {
 			p.mu.Lock()
 			if err != nil {
 				p.cleanupHistory.Add(err)
-				log.Printf("[Event Publisher] Cleanup failed: %v", err)
+				p.log().Error("event publisher cleanup failed", "component", "event_publisher", "error", err)
 			}
 			// 닫은 native 인스턴스를 장시간 실행하는 App에 계속 보관하지 않습니다.
 			for index, instance := range p.instances {

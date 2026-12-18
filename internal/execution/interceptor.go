@@ -60,9 +60,42 @@ func callAfterCompletion(
 	return nil
 }
 
-func PanicError(recovered any) error {
-	if err, ok := recovered.(error); ok {
-		return fmt.Errorf("panic recovered: %w\n%s", err, debug.Stack())
+type panicError struct {
+	value any
+	cause error
+	stack []byte
+}
+
+func (e *panicError) Error() string {
+	if e.cause != nil {
+		return fmt.Sprintf("panic recovered: %v\n%s", e.cause, e.stack)
 	}
-	return fmt.Errorf("panic recovered: %v\n%s", recovered, debug.Stack())
+	return fmt.Sprintf("panic recovered: %v\n%s", e.value, e.stack)
+}
+
+func (e *panicError) Unwrap() error {
+	return e.cause
+}
+
+func PanicError(recovered any) error {
+	stack := debug.Stack()
+	if err, ok := recovered.(error); ok {
+		return &panicError{value: recovered, cause: err, stack: stack}
+	}
+	return &panicError{value: recovered, stack: stack}
+}
+
+// IsPanicError reports whether err or any wrapped error represents a recovered panic.
+func IsPanicError(err error) bool {
+	var pe *panicError
+	return errors.As(err, &pe) && pe != nil
+}
+
+// PanicDetails extracts the recovered panic value and stack trace from err if present.
+func PanicDetails(err error) (value any, stack string, ok bool) {
+	var pe *panicError
+	if errors.As(err, &pe) && pe != nil {
+		return pe.value, string(pe.stack), true
+	}
+	return nil, "", false
 }

@@ -2,11 +2,8 @@ package bootstrap
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
-	"github.com/NARUBROWN/spine/internal/configuration"
-	"log"
 	"net"
 	"net/url"
 	"os"
@@ -14,6 +11,7 @@ import (
 	"syscall"
 
 	adapter "github.com/NARUBROWN/spine/contract/http"
+	"github.com/NARUBROWN/spine/internal/configuration"
 )
 
 func Run(config Config) error { return RunContext(context.Background(), config) }
@@ -42,7 +40,9 @@ func RunContext(ctx context.Context, config Config) (err error) {
 			}
 		}()
 	}
-	printBanner()
+	if !config.DisableBanner {
+		printBanner(resolveLogger(config.Logger))
+	}
 	application, err := prepare(runCtx, config, resources)
 	if err != nil {
 		// 관리 실행에서 요청한 취소는 정상 종료입니다. 자원 정리 오류는 보존합니다.
@@ -68,7 +68,7 @@ func (a *Application) run(ctx context.Context) error {
 		consumerErrors = make(chan error, len(a.consumers))
 	}
 	for _, consumer := range a.consumers {
-		forwardConsumerErrors(consumer.name, consumer.runtime, consumerErrors)
+		forwardConsumerErrors(consumer.name, consumer.runtime, consumerErrors, a.log())
 		go consumer.runtime.Start(ctx)
 	}
 	var transportErrors chan error
@@ -103,9 +103,9 @@ func (a *Application) run(ctx context.Context) error {
 			return nil
 		}
 		httpErrors = make(chan error, 1)
-		log.Printf("[Bootstrap] Server listening on: %s", listener.Addr())
+		a.log().Info("server listening", "component", "bootstrap", "addr", listener.Addr().String())
 		if a.config.HTTP != nil && a.config.HTTP.OpenAPI.Enabled {
-			log.Printf("[OpenAPI] %s", openAPIURL(listener.Addr(), configuration.DocumentPath(a.config.HTTP.OpenAPI), a.config.HTTP.TLS != nil))
+			a.log().Info("OpenAPI document available", "component", "openapi", "url", openAPIURL(listener.Addr(), configuration.DocumentPath(a.config.HTTP.OpenAPI), a.config.HTTP.TLS != nil))
 		}
 		go func() {
 			err := a.server.Serve(a.listener)
@@ -128,7 +128,7 @@ func (a *Application) run(ctx context.Context) error {
 	case err := <-transportErrors:
 		return err
 	case <-ctx.Done():
-		log.Println("[Bootstrap] Shutdown requested. Stopping runtimes...")
+		a.log().Info("shutdown requested, stopping runtimes", "component", "bootstrap")
 		return nil
 	}
 }
