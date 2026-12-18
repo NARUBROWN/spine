@@ -25,13 +25,19 @@ type PlatformPublisher struct {
 	factory        eventadapter.Factory
 	current        *publisherInstance
 	instances      []*publisherInstance
-	creating       chan struct{}
+	creating       *publisherCreation
 	cancelCreate   context.CancelFunc
 	closing        bool
 	closeOnce      sync.Once
 	closeDone      chan struct{}
 	closeErr       error
 	cleanupHistory cleanup.History
+}
+
+type publisherCreation struct {
+	done       chan struct{}
+	err        error
+	shareError bool
 }
 
 type publisherInstance struct {
@@ -65,17 +71,20 @@ func (p *PlatformPublisher) acquire(ctx context.Context) (*publisherInstance, er
 			return instance, nil
 		}
 		if p.creating != nil {
-			ready := p.creating
+			creation := p.creating
 			p.mu.Unlock()
 			select {
-			case <-ready:
+			case <-creation.done:
+				if creation.shareError {
+					return nil, creation.err
+				}
 				continue
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
-		ready := make(chan struct{})
-		p.creating = ready
+		creation := &publisherCreation{done: make(chan struct{})}
+		p.creating = creation
 		createCtx, cancel := context.WithCancel(ctx)
 		p.cancelCreate = cancel
 		p.mu.Unlock()
@@ -84,6 +93,7 @@ func (p *PlatformPublisher) acquire(ctx context.Context) (*publisherInstance, er
 		if err == nil && ctx.Err() != nil {
 			err = ctx.Err()
 		}
+		creatorCanceled := ctx.Err() != nil && errors.Is(err, ctx.Err())
 		p.mu.Lock()
 		p.creating = nil
 		p.cancelCreate = nil
@@ -102,18 +112,26 @@ func (p *PlatformPublisher) acquire(ctx context.Context) (*publisherInstance, er
 			if err != nil {
 				instance.retired = true
 				instance.startClose()
+				instance = nil
 			} else {
 				instance.active = 1
 				p.current = instance
 			}
 		}
-		close(ready)
+		if err != nil && !creatorCanceled && !p.closing {
+			creation.err = err
+			creation.shareError = true
+		}
+		close(creation.done)
 		p.mu.Unlock()
 		return instance, err
 	}
 }
 
 func createPlatformPublisher(ctx context.Context, factory eventadapter.Factory) (native eventadapter.Publisher, err error) {
+	if factory == nil {
+		return nil, fmt.Errorf("%w: factory is nil", eventadapter.ErrInvalidAdapter)
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if cause, ok := recovered.(error); ok {
@@ -124,6 +142,22 @@ func createPlatformPublisher(ctx context.Context, factory eventadapter.Factory) 
 		}
 	}()
 	return factory.NewPublisher(ctx)
+}
+
+func shouldRetirePublisher(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, eventadapter.ErrInvalidState) || errors.Is(err, eventadapter.ErrInvalidAdapter) {
+		return true
+	}
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return false
+	}
+	if errors.Is(err, eventadapter.ErrMessageRejected) || errors.Is(err, eventadapter.ErrUnsupportedCapability) {
+		return false
+	}
+	return true
 }
 
 func (p *PlatformPublisher) Publish(ctx context.Context, message eventadapter.Message) (resultErr error) {
@@ -141,10 +175,11 @@ func (p *PlatformPublisher) Publish(ctx context.Context, message eventadapter.Me
 	defer func() {
 		p.mu.Lock()
 		instance.active--
-		// Caller cancellation does not itself retire the shared resource.
-		// An adapter's own timeout still marks a failed transport for replacement.
-		callerCanceled := ctx.Err() != nil && errors.Is(resultErr, ctx.Err())
-		if !completed || (resultErr != nil && !callerCanceled) || p.closing {
+		// Caller cancellation, message-level rejections, and unsupported capability
+		// errors do not retire a healthy shared publisher.
+		// Panics, invalid state/adapter errors, adapter timeouts, and unclassified
+		// transport errors still mark the instance for replacement.
+		if !completed || shouldRetirePublisher(ctx, resultErr) || p.closing {
 			instance.retired = true
 			if p.current == instance {
 				p.current = nil
@@ -209,7 +244,7 @@ func (p *PlatformPublisher) Close(ctx context.Context) error {
 		go func() {
 			defer close(p.closeDone)
 			if creating != nil {
-				<-creating
+				<-creating.done
 			}
 			p.mu.Lock()
 			instances := append([]*publisherInstance(nil), p.instances...)

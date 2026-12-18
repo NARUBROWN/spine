@@ -58,6 +58,9 @@ type Reader interface {
 type Publisher interface {
 	// Publish는 입력을 변경하지 않으며 반환 후에도 참조하려면 Payload와 Metadata를 복사합니다.
 	// 오류나 취소 시 브로커가 이미 수신했을 수 있으므로 재시도는 중복 발행을 일으킬 수 있습니다.
+	// 크기 초과, 미등록 목적지, 잘못된 메타데이터, 라우팅 불가 등 기반 연결이 여전히 정상인 메시지 단위 거부는
+	// ErrMessageRejected로 감싸서 반환해야 하며, 이 경우 공유 Publisher는 분리되거나 닫히지 않습니다.
+	// 그 외 분류되지 않은 오류는 전송 장애로 간주되어 공유 Publisher가 분리되고 재생성될 수 있습니다.
 	Publish(context.Context, Message) error
 	// Close는 새 발행을 막고 진행 중인 Publish가 끝난 뒤 자원을 한 번 정리합니다.
 	// ctx는 완료 대기만 제한하며 후속 Close는 같은 정리 결과를 기다립니다.

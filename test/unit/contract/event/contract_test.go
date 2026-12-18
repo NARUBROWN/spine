@@ -198,6 +198,26 @@ func (channelFactory) NewPublisher(context.Context) (eventadapter.Publisher, err
 	panic("validation must not create a publisher")
 }
 
+func TestMessageRejectedSentinelIdentity(t *testing.T) {
+	if eventadapter.ErrMessageRejected == nil {
+		t.Fatal("ErrMessageRejected must not be nil")
+	}
+	wrapped := fmt.Errorf("payload too large: %w", eventadapter.ErrMessageRejected)
+	if !errors.Is(wrapped, eventadapter.ErrMessageRejected) {
+		t.Fatalf("wrapped ErrMessageRejected lost sentinel identity: %v", wrapped)
+	}
+	for _, other := range []error{
+		eventadapter.ErrInvalidAdapter,
+		eventadapter.ErrUnsupportedCapability,
+		eventadapter.ErrInvalidState,
+		eventadapter.ErrReaderInvalidated,
+	} {
+		if errors.Is(wrapped, other) {
+			t.Fatalf("ErrMessageRejected must be distinct from %v", other)
+		}
+	}
+}
+
 func ExampleValidateFactory() {
 	factory := &testFactory{capabilities: eventadapter.Capabilities{
 		ContractVersion: eventadapter.ContractVersion,
