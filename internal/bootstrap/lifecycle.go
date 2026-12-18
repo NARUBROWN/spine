@@ -89,6 +89,52 @@ func (a *Application) Close(ctx context.Context) error {
 	}
 }
 
+func (a *Application) shutdownPhaseCount() int {
+	phases := 0
+	if a.wsRuntime != nil {
+		phases++
+	}
+	if a.server != nil {
+		phases++
+	}
+	if len(a.consumers) > 0 {
+		phases++
+	}
+	if len(a.transports) > 0 {
+		phases++
+	}
+	if len(a.shutdownHooks) > 0 {
+		phases++
+	}
+	if len(a.publishers) > 0 {
+		phases++
+	}
+	return phases
+}
+
+func shutdownPhaseDeadline(deadline time.Time, remainingPhases int) time.Time {
+	if remainingPhases <= 1 {
+		return deadline
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return deadline
+	}
+	share := remaining / time.Duration(remainingPhases)
+	if share <= 0 {
+		return deadline
+	}
+	phaseDeadline := time.Now().Add(share)
+	if phaseDeadline.After(deadline) {
+		return deadline
+	}
+	return phaseDeadline
+}
+
+func shutdownPhaseContext(deadline time.Time, remainingPhases int) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), shutdownPhaseDeadline(deadline, remainingPhases))
+}
+
 func (a *Application) closeResources(deadline time.Time) {
 	defer close(a.closeDone)
 	step := func(name string, close func() error) {
@@ -97,41 +143,66 @@ func (a *Application) closeResources(deadline time.Time) {
 			log.Printf("[Bootstrap] %v", err)
 		}
 	}
+	remainingPhases := a.shutdownPhaseCount()
 	if a.wsSender != nil {
 		a.wsSender.Close()
 	}
 	if a.wsRuntime != nil {
-		step("WebSocket runtime", func() error { a.wsRuntime.Stop(); return nil })
+		wsCtx, cancelWS := shutdownPhaseContext(deadline, remainingPhases)
+		step("WebSocket runtime", func() error { return a.wsRuntime.StopContext(wsCtx) })
+		cancelWS()
+		remainingPhases--
 	}
 	if a.server != nil {
-		step("HTTP adapter", func() error { return a.server.Shutdown(context.Background()) })
+		httpCtx, cancelHTTP := shutdownPhaseContext(deadline, remainingPhases)
+		step("HTTP adapter", func() error { return a.server.Shutdown(httpCtx) })
+		cancelHTTP()
+		remainingPhases--
 	}
 	if a.listener != nil {
 		step("HTTP listener", a.listener.Close)
 	}
-	for i := len(a.consumers) - 1; i >= 0; i-- {
-		runtime := a.consumers[i]
-		step(runtime.name+" consumer", runtime.runtime.Stop)
+	if len(a.consumers) > 0 {
+		phaseDeadline := shutdownPhaseDeadline(deadline, remainingPhases)
+		for i := len(a.consumers) - 1; i >= 0; i-- {
+			runtime := a.consumers[i]
+			consumerCtx, cancelConsumer := shutdownPhaseContext(phaseDeadline, i+1)
+			step(runtime.name+" consumer", func() error { return runtime.runtime.StopContext(consumerCtx) })
+			cancelConsumer()
+		}
+		remainingPhases--
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), a.shutdownTimeout())
-	defer cancel()
-	for i := len(a.transports) - 1; i >= 0; i-- {
-		transport := a.transports[i]
-		step("custom transport", func() error { return transport.Stop(ctx) })
+	if len(a.transports) > 0 {
+		phaseDeadline := shutdownPhaseDeadline(deadline, remainingPhases)
+		for i := len(a.transports) - 1; i >= 0; i-- {
+			transport := a.transports[i]
+			transportCtx, cancelTransport := shutdownPhaseContext(phaseDeadline, i+1)
+			step("custom transport", func() error { return transport.Stop(transportCtx) })
+			cancelTransport()
+		}
+		remainingPhases--
 	}
 	if len(a.shutdownHooks) > 0 {
-		hookCtx, cancelHooks := context.WithDeadline(context.Background(), deadline)
-		defer cancelHooks()
+		phaseDeadline := shutdownPhaseDeadline(deadline, remainingPhases)
 		for index, hook := range a.shutdownHooks {
+			hookCtx, cancelHook := shutdownPhaseContext(phaseDeadline, len(a.shutdownHooks)-index)
 			step(fmt.Sprintf("shutdown hook[%d]", index), func() error { return hook(hookCtx) })
+			cancelHook()
 		}
+		remainingPhases--
 	}
 	if a.stopPublishing != nil {
 		a.stopPublishing()
 	}
-	for i := len(a.publishers) - 1; i >= 0; i-- {
-		publisher := a.publishers[i]
-		step(publisher.name+" publisher", func() error { return publisher.close(context.Background()) })
+	if len(a.publishers) > 0 {
+		phaseDeadline := shutdownPhaseDeadline(deadline, remainingPhases)
+		for i := len(a.publishers) - 1; i >= 0; i-- {
+			publisher := a.publishers[i]
+			pubCtx, cancelPub := shutdownPhaseContext(phaseDeadline, i+1)
+			step(publisher.name+" publisher", func() error { return publisher.close(pubCtx) })
+			cancelPub()
+		}
+		remainingPhases--
 	}
 }
 

@@ -40,6 +40,8 @@ type Runtime struct {
 	started           bool
 	stopped           bool
 	stopOnce          sync.Once
+	stopCleanupOnce   sync.Once
+	stopDone          chan struct{}
 	doneOnce          sync.Once
 	cancel            context.CancelFunc
 	errChan           chan error
@@ -440,21 +442,48 @@ func (r *Runtime) buildValidationReader(ctx context.Context, reg Registration) (
 }
 
 func (r *Runtime) Stop() error {
+	return r.StopContext(context.Background())
+}
+
+func (r *Runtime) StopContext(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("consumer stop context is nil")
+	}
 	r.initiateStop()
-	r.workers.Wait()
-	r.cleanupOnce.Do(func() {
-		r.lifecycleMu.Lock()
-		prepared := r.prepared
-		r.prepared = nil
-		r.lifecycleMu.Unlock()
-		for _, reader := range prepared {
-			_ = r.closeReader(reader)
-		}
-		r.cleanupMu.Lock()
-		r.cleanupErr = r.cleanupHistory.Take()
-		r.cleanupMu.Unlock()
-		r.finish()
+	r.stopCleanupOnce.Do(func() {
+		r.stopDone = make(chan struct{})
+		go func() {
+			defer close(r.stopDone)
+			r.workers.Wait()
+			r.cleanupOnce.Do(func() {
+				r.lifecycleMu.Lock()
+				prepared := r.prepared
+				r.prepared = nil
+				r.lifecycleMu.Unlock()
+				for _, reader := range prepared {
+					_ = r.closeReader(reader)
+				}
+				r.cleanupMu.Lock()
+				r.cleanupErr = r.cleanupHistory.Take()
+				r.cleanupMu.Unlock()
+				r.finish()
+			})
+		}()
 	})
+	select {
+	case <-r.stopDone:
+		return r.stopResult()
+	default:
+	}
+	select {
+	case <-r.stopDone:
+		return r.stopResult()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runtime) stopResult() error {
 	r.cleanupMu.Lock()
 	defer r.cleanupMu.Unlock()
 	return r.cleanupErr
