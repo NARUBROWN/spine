@@ -11,6 +11,14 @@ import (
 	"github.com/NARUBROWN/spine/pkg/spine"
 )
 
+// DecodeError marks an unrecoverable payload decoding failure before validation or handler invocation.
+type DecodeError struct {
+	Err error
+}
+
+func (e *DecodeError) Error() string { return e.Err.Error() }
+func (e *DecodeError) Unwrap() error { return e.Err }
+
 type DTOResolver struct {
 	Validator validation.Validator
 }
@@ -26,14 +34,14 @@ func (r *DTOResolver) Resolve(ctx spine.EventCtx, meta resolver.ParameterMeta, m
 
 	payload := message.Payload
 	if payload == nil {
-		return nil, fmt.Errorf("cannot create DTO because payload is empty")
+		return nil, &DecodeError{Err: fmt.Errorf("cannot create DTO because payload is empty")}
 	}
 
 	// DTO 인스턴스 생성
 	dtoPtr := reflect.New(meta.Type)
 
 	if err := jsondecode.Unmarshal(slices.Clone(payload), dtoPtr.Interface()); err != nil {
-		return nil, fmt.Errorf("DTO deserialization failed: %w", err)
+		return nil, &DecodeError{Err: fmt.Errorf("DTO deserialization failed: %w", err)}
 	}
 
 	dto := dtoPtr.Elem().Interface()

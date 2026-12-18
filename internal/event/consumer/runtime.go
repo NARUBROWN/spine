@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/NARUBROWN/spine/internal/configuration"
 	"github.com/NARUBROWN/spine/internal/event/cleanup"
 	eventresolver "github.com/NARUBROWN/spine/internal/event/consumer/resolver"
+	"github.com/NARUBROWN/spine/internal/execution"
 	"github.com/NARUBROWN/spine/internal/invoker"
 )
 
@@ -30,6 +33,7 @@ type Runtime struct {
 	factory           runnerFactory
 	invoker           *invoker.Invoker
 	argumentResolvers []eventresolver.ArgumentResolver
+	failureHandler    configuration.ConsumerFailureHandler
 	lifecycleMu       sync.Mutex
 	prepared          map[string]Reader
 	cleanupMu         sync.Mutex
@@ -67,6 +71,10 @@ type TransportRetryPolicy struct {
 
 type retryPolicyProvider interface {
 	ConsumerRetryPolicy() TransportRetryPolicy
+}
+
+type failureHandlerProvider interface {
+	ConsumerFailureHandler() configuration.ConsumerFailureHandler
 }
 
 type startupValidator interface {
@@ -127,6 +135,55 @@ func (r *Runtime) retryPolicy() TransportRetryPolicy {
 	return NewTransportRetryPolicy(0, 0, 0, 0, 0)
 }
 
+func (r *Runtime) SetFailureHandler(handler configuration.ConsumerFailureHandler) {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.failureHandler = handler
+}
+
+func (r *Runtime) consumerFailureHandler() configuration.ConsumerFailureHandler {
+	if r.failureHandler != nil {
+		return r.failureHandler
+	}
+	if provider, ok := r.factory.(failureHandlerProvider); ok {
+		return provider.ConsumerFailureHandler()
+	}
+	return nil
+}
+
+func (r *Runtime) decideFailureAction(
+	ctx context.Context,
+	handler configuration.ConsumerFailureHandler,
+	reg Registration,
+	msg *Message,
+	failure *messageFailure,
+	consecutiveFailures int,
+) (action configuration.ConsumerFailureAction) {
+	if handler == nil {
+		return configuration.ConsumerFailureNack
+	}
+	action = configuration.ConsumerFailureNack
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Printf(
+				"[Event Consumer] Failure handler panicked (%s): %v",
+				reg.Topic,
+				execution.PanicError(recovered),
+			)
+			action = configuration.ConsumerFailureNack
+		}
+	}()
+	return handler(ctx, configuration.ConsumerFailure{
+		Topic:               reg.Topic,
+		EventName:           msg.EventName,
+		Payload:             slices.Clone(msg.Payload),
+		Metadata:            maps.Clone(msg.Metadata),
+		Kind:                failure.kind,
+		Err:                 failure.err,
+		ConsecutiveFailures: consecutiveFailures,
+	})
+}
+
 // Errors는 런타임 내부에서 발생한 치명적 에러를 전달받기 위한 채널입니다.
 // 치명적 에러로 중단할 때는 에러를 먼저 채널에 기록한 뒤 Done을 닫습니다.
 // Errors와 Done을 함께 기다리는 호출자는 Done을 관찰한 경우 Errors를 한 번 더
@@ -147,6 +204,7 @@ func (r *Runtime) Start(ctx context.Context) {
 	}
 	ctx, r.cancel = context.WithCancel(ctx)
 	r.started = true
+	failureHandler := r.consumerFailureHandler()
 	registrations := r.registry.Registrations()
 	r.workers.Add(len(registrations))
 	for _, registration := range registrations {
@@ -168,6 +226,8 @@ func (r *Runtime) Start(ctx context.Context) {
 			}
 
 			retryPolicy := r.retryPolicy()
+			nackDelay := retryPolicy.InitialDelay
+			consecutiveFailures := 0
 			if reader == nil {
 				var ok bool
 				reader, ok = r.acquireReader(ctx, reg, retryPolicy, nil, true, "initialization")
@@ -197,13 +257,34 @@ func (r *Runtime) Start(ctx context.Context) {
 						continue
 					}
 
-					executionErr := r.executeMessage(ctx, reg, msg)
-					if err := executionErr; err != nil {
+					if failure := r.executeMessage(ctx, reg, msg); failure != nil {
+						consecutiveFailures++
 						log.Printf(
-							"[Event Consumer] Handler execution failed (%s): %v",
+							"[Event Consumer] Message processing failed (topic=%s kind=%s): %v",
 							reg.Topic,
-							err,
+							failure.kind,
+							failure.err,
 						)
+						action := r.decideFailureAction(ctx, failureHandler, reg, msg, failure, consecutiveFailures)
+						if action == configuration.ConsumerFailureAck {
+							if ackErr := msg.Ack(); ackErr != nil {
+								log.Printf(
+									"[Event Consumer] ACK failed after failure handler decision (%s): %v",
+									reg.Topic,
+									ackErr,
+								)
+								_ = r.closeReader(reader)
+								reader = nil
+								reader, ok = r.acquireReader(ctx, reg, retryPolicy, ackErr, false, "reconnect")
+								if !ok {
+									return
+								}
+								continue
+							}
+							consecutiveFailures = 0
+							nackDelay = retryPolicy.InitialDelay
+							continue
+						}
 						// 핸들러 실패 시 NACK
 						if nackErr := msg.Nack(); nackErr != nil {
 							if !errors.Is(nackErr, ErrReaderInvalidated) {
@@ -223,6 +304,13 @@ func (r *Runtime) Start(ctx context.Context) {
 							if !ok {
 								return
 							}
+							continue
+						}
+						if consecutiveFailures > 1 {
+							if !r.waitRetry(ctx, r.jitterDelay(nackDelay, retryPolicy.Jitter)) {
+								return
+							}
+							nackDelay = nextRetryDelay(nackDelay, retryPolicy)
 						}
 						continue
 					}
@@ -242,7 +330,10 @@ func (r *Runtime) Start(ctx context.Context) {
 						if !ok {
 							return
 						}
+						continue
 					}
+					consecutiveFailures = 0
+					nackDelay = retryPolicy.InitialDelay
 				}
 			}
 		}(registration, initial)

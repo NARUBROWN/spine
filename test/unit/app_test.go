@@ -1,9 +1,11 @@
 package spine
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
+	eventadapter "github.com/NARUBROWN/spine/contract/event"
 	"github.com/NARUBROWN/spine/core"
 	"github.com/NARUBROWN/spine/pkg/boot"
 	contextapi "github.com/NARUBROWN/spine/pkg/spine"
@@ -76,5 +78,38 @@ func TestEventCleanupHistoryOptionsRemainIndependent(t *testing.T) {
 	options := application.eventAdapters[0].Options
 	if options.PublisherErrorHistory.MaxEntries != 3 || options.ConsumerErrorHistory.MaxEntries != 7 {
 		t.Fatal(options)
+	}
+}
+
+type appEventFactoryStub struct{}
+
+func (appEventFactoryStub) Capabilities() eventadapter.Capabilities {
+	return eventadapter.Capabilities{ContractVersion: eventadapter.ContractVersion, Consume: true}
+}
+func (appEventFactoryStub) NewReader(context.Context, eventadapter.Subscription) (eventadapter.Reader, error) {
+	return nil, nil
+}
+func (appEventFactoryStub) NewPublisher(context.Context) (eventadapter.Publisher, error) {
+	return nil, nil
+}
+
+func TestWithEventConsumerFailureHandlerConfiguresAdapterOptionAndValidates(t *testing.T) {
+	called := false
+	application := New(WithEventAdapter("events", appEventFactoryStub{},
+		WithEventConsumerFailureHandler(func(context.Context, boot.ConsumerFailure) boot.ConsumerFailureAction {
+			called = true
+			return boot.ConsumerFailureAck
+		}),
+	)).(*app)
+
+	handler := application.eventAdapters[0].Options.ConsumerFailureHandler
+	if handler == nil {
+		t.Fatal("ConsumerFailureHandler was not stored in EventOptions")
+	}
+	if action := handler(context.Background(), boot.ConsumerFailure{Kind: boot.ConsumerFailureDecode}); action != boot.ConsumerFailureAck || !called {
+		t.Fatalf("unexpected handler invocation result: action=%v called=%v", action, called)
+	}
+	if err := application.Validate(boot.Options{}); err != nil {
+		t.Fatalf("Validate failed with WithEventConsumerFailureHandler: %v", err)
 	}
 }
