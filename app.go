@@ -3,6 +3,7 @@ package spine
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"time"
@@ -88,6 +89,8 @@ type app struct {
 	eventAdapters                []bootstrap.EventAdapterBinding
 	validator                    validation.Validator
 	validatorConfigured          bool
+	logger                       *slog.Logger
+	loggerConfigured             bool
 	shutdownHooks                []any
 }
 
@@ -155,6 +158,15 @@ func WithValidator(validator validation.Validator) Option {
 	return Option{apply: func(a *app) {
 		a.validator = validator
 		a.validatorConfigured = true
+	}}
+}
+
+// WithLogger는 프레임워크 전반에서 사용할 구조화 로거를 등록합니다.
+// 생략하면 slog.Default()를 사용하며, 명시적으로 등록한 nil은 앱 사전 검사에서 거부합니다.
+func WithLogger(logger *slog.Logger) Option {
+	return Option{apply: func(a *app) {
+		a.logger = logger
+		a.loggerConfigured = true
 	}}
 }
 
@@ -258,6 +270,7 @@ func (a *app) bootstrapConfig(opts boot.Options) bootstrap.Config {
 		ShutdownHooks:                a.shutdownHooks,
 		EnableGracefulShutdown:       opts.EnableGracefulShutdown,
 		ShutdownTimeout:              opts.ShutdownTimeout,
+		DisableBanner:                opts.DisableBanner,
 		EventAdapters:                a.eventAdapters,
 		ConsumerRegistry:             a.consumerRegistry,
 		WebSocketRegistry:            a.websocketRegistry,
@@ -266,6 +279,8 @@ func (a *app) bootstrapConfig(opts boot.Options) bootstrap.Config {
 		WebSocketAdapterFactory:      a.websocketAdapterFactory,
 		Validator:                    a.validator,
 		ValidatorConfigured:          a.validatorConfigured,
+		Logger:                       a.logger,
+		LoggerConfigured:             a.loggerConfigured,
 	}
 }
 

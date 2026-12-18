@@ -11,17 +11,13 @@ import (
 	"github.com/NARUBROWN/spine/pkg/event/publish"
 )
 
-// WriteErrorResponse는 오류가 발생한 위치와 무관하게 같은 HTTP 응답 규칙을 적용합니다.
-// 명시적인 HTTPError는 일반 오류 분류보다 우선하며 400~599 상태만 허용합니다.
-func WriteErrorResponse(writer httpcontract.ResponseWriter, err error) error {
-	status := http.StatusInternalServerError
-	message := "Internal server error"
-	var responseErr error
-	var body json.RawMessage
+func classifyError(err error) (status int, message string, body json.RawMessage, invalidStatusErr error) {
+	status = http.StatusInternalServerError
+	message = "Internal server error"
 	var httpErr *httpfailure.HTTPError
 	if errors.As(err, &httpErr) && httpErr != nil {
 		if httpErr.Status < http.StatusBadRequest || httpErr.Status > 599 {
-			responseErr = fmt.Errorf("invalid HTTP error status %d", httpErr.Status)
+			invalidStatusErr = fmt.Errorf("invalid HTTP error status %d", httpErr.Status)
 		} else {
 			status, message = httpErr.Status, httpErr.Message
 		}
@@ -35,6 +31,19 @@ func WriteErrorResponse(writer httpcontract.ResponseWriter, err error) error {
 			status, message = http.StatusRequestEntityTooLarge, "Request entity too large"
 		}
 	}
+	return status, message, body, invalidStatusErr
+}
+
+// ErrorStatus returns the HTTP status code that WriteErrorResponse assigns to err.
+func ErrorStatus(err error) int {
+	status, _, _, _ := classifyError(err)
+	return status
+}
+
+// WriteErrorResponse는 오류가 발생한 위치와 무관하게 같은 HTTP 응답 규칙을 적용합니다.
+// 명시적인 HTTPError는 일반 오류 분류보다 우선하며 400~599 상태만 허용합니다.
+func WriteErrorResponse(writer httpcontract.ResponseWriter, err error) error {
+	status, message, body, responseErr := classifyError(err)
 	if body == nil {
 		body = InputErrorJSON(err, status, message)
 	}

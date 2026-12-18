@@ -5,14 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/NARUBROWN/spine/contract/description"
-	"github.com/NARUBROWN/spine/internal/endpoint"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/NARUBROWN/spine/contract/description"
 	adapter "github.com/NARUBROWN/spine/contract/http"
 	"github.com/NARUBROWN/spine/core"
+	"github.com/NARUBROWN/spine/internal/endpoint"
 	"github.com/NARUBROWN/spine/internal/event/consumer"
 	"github.com/NARUBROWN/spine/internal/ws"
 )
@@ -32,6 +32,7 @@ type publisherCloser struct {
 // Application은 준비가 성공한 자원만 보관하고 공통 정리 순서를 관리합니다.
 type Application struct {
 	config          Config
+	logger          *slog.Logger
 	description     description.HTTP
 	descriptionOnce sync.Once
 	descriptionErr  error
@@ -47,6 +48,10 @@ type Application struct {
 	closeOnce       sync.Once
 	closeDone       chan struct{}
 	closeErr        error
+}
+
+func (a *Application) log() *slog.Logger {
+	return resolveLogger(a.logger)
 }
 
 func (a *Application) HTTPAdapter() adapter.HTTPAdapter { return a.server }
@@ -159,7 +164,7 @@ func (a *Application) closeResources(deadline time.Time) {
 	step := func(name string, close func() error) {
 		if err := closeResource(name, close); err != nil {
 			a.closeErr = errors.Join(a.closeErr, err)
-			log.Printf("[Bootstrap] %v", err)
+			a.log().Error("resource cleanup failed", "component", "bootstrap", "resource", name, "error", err)
 		}
 	}
 	remainingWeight := a.shutdownTotalWeight()

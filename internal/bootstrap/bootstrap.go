@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	publicWS "github.com/NARUBROWN/spine/pkg/ws"
-	"log"
+	"io"
+	"log/slog"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/NARUBROWN/spine/internal/ws"
 	wsResolver "github.com/NARUBROWN/spine/internal/ws/resolver"
 	"github.com/NARUBROWN/spine/pkg/spine"
+	publicWS "github.com/NARUBROWN/spine/pkg/ws"
 )
 
 type Config struct {
@@ -43,6 +45,7 @@ type Config struct {
 	ShutdownHooks                []any
 	EnableGracefulShutdown       bool
 	ShutdownTimeout              time.Duration
+	DisableBanner                bool
 	EventAdapters                []EventAdapterBinding
 	ConsumerRegistry             *consumer.Registry
 	HTTP                         *configuration.HTTPOptions
@@ -51,7 +54,16 @@ type Config struct {
 	WebSocketRegistry            *ws.Registry
 	Validator                    validation.Validator
 	ValidatorConfigured          bool
+	Logger                       *slog.Logger
+	LoggerConfigured             bool
 	RoutesCollected              bool
+}
+
+func resolveLogger(logger *slog.Logger) *slog.Logger {
+	if logger != nil {
+		return logger
+	}
+	return slog.Default()
 }
 
 // EventAdapterBinding은 구현과 공통 실행 정책을 연결하는 준비 설정입니다.
@@ -132,6 +144,14 @@ func validate(config Config) ([]configuration.OpenAPIResource, error) {
 			Code:    "SHUTDOWN_TIMEOUT_INVALID",
 			Message: "Shutdown timeout cannot be negative.",
 			Hint:    "Use zero for the default or a positive duration.",
+		})
+	}
+	if config.LoggerConfigured && config.Logger == nil {
+		issues = append(issues, configuration.ConfigIssue{
+			Path:    "Logger",
+			Code:    "LOGGER_NIL",
+			Message: "Logger cannot be nil when explicitly configured.",
+			Hint:    "Provide a non-nil *slog.Logger to WithLogger or omit WithLogger to use slog.Default().",
 		})
 	}
 	names := make(map[string]bool)
@@ -425,7 +445,7 @@ func isPathParam(seg string) bool {
 }
 
 // forwardConsumerErrors는 특정 런타임의 치명적 에러를 공용 채널로 전달한다.
-func forwardConsumerErrors(name string, runtime *consumer.Runtime, out chan<- error) {
+func forwardConsumerErrors(name string, runtime *consumer.Runtime, out chan<- error, logger *slog.Logger) {
 	go func() {
 		err := waitConsumerError(runtime.Errors(), runtime.Done())
 		if err == nil {
@@ -435,7 +455,11 @@ func forwardConsumerErrors(name string, runtime *consumer.Runtime, out chan<- er
 		select {
 		case out <- wrapped:
 		default:
-			log.Printf("%v (could not forward because the consumer error channel is full)", wrapped)
+			resolveLogger(logger).Error("consumer runtime error could not be forwarded because the error channel is full",
+				"component", "bootstrap",
+				"consumer", name,
+				"error", wrapped,
+			)
 		}
 	}()
 }
@@ -468,9 +492,11 @@ ____/ /__  /_/ /  / _  / / /  __/
 `
 )
 
-func printBanner() {
-	fmt.Print(spineBanner)
-	log.Printf("[Bootstrap] Spine version: %s", runtimeSpineVersion())
+var bannerWriter io.Writer = os.Stdout
+
+func printBanner(logger *slog.Logger) {
+	_, _ = fmt.Fprint(bannerWriter, spineBanner)
+	resolveLogger(logger).Info("Spine version", "component", "bootstrap", "version", runtimeSpineVersion())
 }
 
 func webSocketArgumentResolvers(v validation.Validator) []wsResolver.ArgumentResolver {

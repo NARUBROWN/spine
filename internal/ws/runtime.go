@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	validation "github.com/NARUBROWN/spine/contract/validator"
@@ -70,6 +71,7 @@ type Runtime struct {
 	// 연결을 업그레이드하기 전에 슬롯을 미리 확보합니다.
 	connectionSlots     int
 	upgradeInterceptors []core.WebSocketUpgradeInterceptor
+	logger              atomic.Pointer[slog.Logger]
 }
 
 type trackedConn struct {
@@ -216,7 +218,12 @@ func (r *Runtime) HandleConn(w http.ResponseWriter, req *http.Request, reg Regis
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte("{\"code\":\"WEBSOCKET_CAPACITY_EXCEEDED\",\"message\":\"WebSocket connection capacity has been reached.\"}\n"))
-			log.Printf("[WS] Connection rejected: capacity reached (path=%s, active_and_pending=%d, limit=%d)", reg.Path, slots, r.options.MaxConnections)
+			r.log().Warn("WebSocket connection rejected: capacity reached",
+				"component", "ws",
+				"path", reg.Path,
+				"active_and_pending", slots,
+				"limit", r.options.MaxConnections,
+			)
 		}
 		return
 	}
@@ -254,7 +261,11 @@ func (r *Runtime) HandleConn(w http.ResponseWriter, req *http.Request, reg Regis
 		_ = conn.Close()
 	}()
 
-	log.Printf("[WS] Connection established (conn=%p, path=%s)", &connID, reg.Path)
+	r.log().Info("WebSocket connection established",
+		"component", "ws",
+		"conn_id", connID,
+		"path", reg.Path,
+	)
 
 	sendFn := func(messageType int, data []byte) error {
 		return tracked.writeMessage(messageType, data, r.options.WriteTimeout)
@@ -287,13 +298,23 @@ func (r *Runtime) HandleConn(w http.ResponseWriter, req *http.Request, reg Regis
 	for {
 		msgType, payload, err := conn.ReadMessage()
 		if err != nil {
-			log.Printf("[WS] Connection closed (conn=%p): %v", &connID, err)
+			r.log().Info("WebSocket connection closed",
+				"component", "ws",
+				"conn_id", connID,
+				"path", reg.Path,
+				"error", err,
+			)
 			return
 		}
 
 		err = r.executeMessage(session, msgType, payload, sendFn, reg.Meta, reg.Interceptors...)
 		if err != nil {
-			log.Printf("[WS] Handler failed (conn=%p): %v", &connID, err)
+			r.log().Error("WebSocket handler failed",
+				"component", "ws",
+				"conn_id", connID,
+				"path", reg.Path,
+				"error", err,
+			)
 			code, reason := wsadapter.CloseInternalServerErr, "handler error"
 			if _, ok := validation.AsError(err); ok {
 				code, reason = wsadapter.ClosePolicyViolation, "invalid message"
@@ -310,7 +331,11 @@ func (r *Runtime) HandleConn(w http.ResponseWriter, req *http.Request, reg Regis
 func (r *Runtime) upgradeConnection(w http.ResponseWriter, req *http.Request, reg Registration) wsadapter.Connection {
 	if err := r.beforeUpgrade(req.Context(), newWebSocketRequestSnapshot(req), reg); err != nil {
 		writeHandshakeRejection(w, err)
-		log.Printf("[WS] Handshake rejected (path=%s): %v", reg.Path, err)
+		r.log().Warn("WebSocket handshake rejected",
+			"component", "ws",
+			"path", reg.Path,
+			"error", err,
+		)
 		return nil
 	}
 
@@ -327,11 +352,19 @@ func (r *Runtime) upgradeConnection(w http.ResponseWriter, req *http.Request, re
 		if wsadapter.ValidateConnection(conn) == nil {
 			_ = conn.Close()
 		}
-		log.Printf("[WS] Upgrade failed (%s): %v", reg.Path, err)
+		r.log().Error("WebSocket upgrade failed",
+			"component", "ws",
+			"path", reg.Path,
+			"error", err,
+		)
 		return nil
 	}
 	if err := wsadapter.ValidateConnection(conn); err != nil {
-		log.Printf("[WS] Upgrade failed (%s): %v", reg.Path, err)
+		r.log().Error("WebSocket upgrade failed",
+			"component", "ws",
+			"path", reg.Path,
+			"error", err,
+		)
 		return nil
 	}
 	return conn
@@ -472,7 +505,7 @@ func (r *Runtime) startStop(ctx context.Context) {
 			r.stopErr = stopErr
 
 			r.handlers.Wait()
-			log.Printf("[WS] WebSocket runtime stopped")
+			r.log().Info("WebSocket runtime stopped", "component", "ws")
 		}()
 	})
 }
@@ -662,4 +695,16 @@ func (r *Runtime) UseValidator(v validation.Validator) {
 		panic("ws: configure validator before accepting connections")
 	}
 	r.argumentResolvers = wsresolver.Resolvers(v)
+}
+
+// UseLogger configures the structured logger used by the WebSocket runtime.
+func (r *Runtime) UseLogger(logger *slog.Logger) {
+	r.logger.Store(logger)
+}
+
+func (r *Runtime) log() *slog.Logger {
+	if logger := r.logger.Load(); logger != nil {
+		return logger
+	}
+	return slog.Default()
 }
