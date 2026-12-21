@@ -21,7 +21,7 @@ See docs/guides/contexts.md and docs/migration/http-context.md.
 
 ## Application composition and HTTP
 
-Register prototypes with Constructor(dependencies...) *Type methods and explicit constructor.Controller, Service, Repository, Interceptor or Custom roles. Custom factories are not collected as HTTP controllers. Use one app.Constructor call for related dependencies. Constructors only assemble resources and must not start background goroutines.
+Register prototypes with Constructor(dependencies...) *Type methods and explicit constructor.Controller, Service, Repository, Interceptor or Custom roles. Custom factories are not collected as HTTP controllers. Use one app.Constructor call for related dependencies. Constructors only assemble resources and must not start background goroutines. Every global and route HTTP, WebSocket frame, and WebSocket upgrade interceptor (including cors.CORSInterceptor via constructor.Custom) must be registered in app.Constructor; both &Type{} and (*Type)(nil) act as DI type markers. Configure core structured logging with spine.WithLogger(*slog.Logger) and boot.Options.DisableBanner.
 
 Controllers implement RegisterRoutes(*api.Registry). Put HTTP anonymous callbacks directly in r.GET/r.POST and other route declarations. Arguments use input.Path, Query, Header and Body wrappers. Scalar paths are dereferenced; struct wrappers expose fields. Do not use plain HTTP DTO pointers, deprecated app.Route or old OptionSet wrappers in new examples.
 
@@ -35,19 +35,19 @@ Register r.WS(path, callback, options...). Paths are static, obey groups/global 
 
 Inject ws.Sender. Send(ctx, connectionID, messageType, bytes) waits for the platform write and serializes connection writes. IDs are process-local handles, not user identities. Authorize target selection. Handle ErrConnectionNotFound, ErrSenderClosed and native errors. Success does not prove client receipt; retries can duplicate output. The deprecated ws.Send capability is connection-local and expires after frame completion.
 
-Frame interceptors implement PreMessage, PostMessage, BeforeMessageCompletion and AfterMessageCompletion. Register via app.WebSocketInterceptor or api.WebSocketInterceptors. Upgrade authentication implements BeforeUpgrade(context.Context, ws.Handshake, core.HandlerMeta) error and registers with the separate WebSocketUpgradeInterceptor APIs. Rename PreHandshake and register it explicitly. Do not reuse HTTP interceptor registration for WS frames.
+Frame interceptors implement PreMessage, PostMessage, BeforeMessageCompletion and AfterMessageCompletion. Register them in app.Constructor and apply via app.WebSocketInterceptor or api.WebSocketInterceptors using type markers (&Type{} or (*Type)(nil)). Upgrade authentication implements BeforeUpgrade(context.Context, ws.Handshake, core.HandlerMeta) error, registers in app.Constructor, and applies with the separate WebSocketUpgradeInterceptor APIs. Rename PreHandshake and register it explicitly. Do not reuse HTTP interceptor registration for WS frames.
 
 See docs/migration/websocket-dx.md and docs/examples/websocket.md.
 
 ## Publishing and consuming events
 
-Inject pkg/event/publish.Publisher; the application owns one aggregate instance. Do not register a Publisher constructor. Register native platform factories with spine.WithEventAdapter. Event(ctx, destination, publish.Fields, options...) serializes once, fans out concurrently and waits for all enabled publishers. Return errors to callers. No platform returns publish.ErrUnavailable.
+Inject pkg/event/publish.Publisher; the application owns one aggregate instance. Do not register a Publisher constructor. Register native platform factories with spine.WithEventAdapter and optional spine.WithEventPublishDestinations (adapters implementing contract/event.DestinationSource automatically bind their configured destinations). Event(ctx, destination, publish.Fields, options...) validates target routing before serializing once, fans out concurrently to matching publishers (or those named by publish.WithAdapters) and waits for their results. Return errors to callers. No platform returns publish.ErrUnavailable; unmatched destinations return publish.ErrDestinationUnrouted and unknown adapter names return publish.ErrUnknownAdapter.
 
 The package-level publish.Event, execution EventBus and deferred drain path have been removed. A later HTTP handler/response failure does not undo a confirmed send. Do not describe publishing as queued or request-bound.
 
-WithMessageID, WithOccurredAt and WithMetadata preserve retry identity. Message IDs use Message.Metadata["message_id"], not an implied native broker field. Failures can follow broker acceptance; deduplicate consumers. Retire failed native publishers and recreate on a later call without automatically retrying the failed message.
+WithMessageID, WithOccurredAt and WithMetadata preserve retry identity. Message IDs use Message.Metadata["message_id"], not an implied native broker field. Failures can follow broker acceptance; deduplicate consumers. Retire failed native publishers on transport errors and recreate on a later call without automatically retrying the failed message; contract/event.ErrMessageRejected and ErrUnsupportedCapability keep the shared native publisher alive.
 
-Consumer handlers use spine.EventCtx. The runtime selects a handler by its trusted subscription, not producer metadata. HTTP interceptors and response handlers do not execute for consumers. Successful execution leads to ACK; errors/panics lead to NACK. Reader/settlement failure closes the reader before reconnecting; ErrReaderInvalidated protects failed Kafka offsets. Retry options govern transport recovery, not handler business attempts.
+Consumer handlers use spine.EventCtx. The runtime selects a handler by its trusted subscription, not producer metadata. HTTP interceptors and response handlers do not execute for consumers. Successful execution leads to ACK; errors/panics default to NACK with exponential backoff on consecutive Nack() == nil deliveries, or can be quarantined with ConsumerFailureAck via spine.WithEventConsumerFailureHandler. Reader/settlement failure closes the reader before reconnecting; ErrReaderInvalidated protects failed Kafka offsets. Retry options govern transport recovery, not handler business attempts.
 
 A durable outbox writes business and event rows in one transaction, relays with stable identity, marks sent after confirmation and deduplicates downstream. The publish-only sample uses one memory row and is not production persistence.
 
