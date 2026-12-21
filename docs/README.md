@@ -2,7 +2,7 @@
 
 English is the default documentation language. [Korean originals](ko/README.md) are retained under `docs/ko/`; historical source text is marked as such. Other README translations are available in [Japanese](ja/README.md), [Simplified Chinese](zh-Hans/README.md) and [Traditional Chinese](zh-Hant/README.md).
 
-This branch targets `v0.7.7` (next preview candidate `v0.7.7-preview.1`) and extends the published `v0.7.6` release. Select matching core, platform and CLI contracts before running an application.
+This branch targets `v0.8.0` (next preview candidate `v0.8.0-preview.1`) and extends the published `v0.7.6` release. Select matching core, platform and CLI contracts before running an application.
 
 ## Start with an example
 
@@ -46,6 +46,6 @@ This branch targets `v0.7.7` (next preview candidate `v0.7.7-preview.1`) and ext
 
 ## Migration history
 
-Use [v0.7.7 source migration](migration/v0.7.7.md) for current development. Historical guides remain for [v0.7.6](migration/v0.7.6.md), [v0.7.5](migration/v0.7.5.md), [v0.7.2](migration/v0.7.2.md), [v0.7.1](migration/v0.7.1.md), [v0.7.0](migration/v0.7.0.md), [v0.6.6](migration/v0.6.6.md), [v0.6.5](migration/v0.6.5.md), [v0.5.2](migration/v0.5.2.md), [v0.5.1](migration/v0.5.1.md) and [v0.5](migration/v0.5.md).
+Use [v0.8.0 source migration](migration/v0.8.0.md) for current development. Historical guides remain for [v0.7.6](migration/v0.7.6.md), [v0.7.5](migration/v0.7.5.md), [v0.7.2](migration/v0.7.2.md), [v0.7.1](migration/v0.7.1.md), [v0.7.0](migration/v0.7.0.md), [v0.6.6](migration/v0.6.6.md), [v0.6.5](migration/v0.6.5.md), [v0.5.2](migration/v0.5.2.md), [v0.5.1](migration/v0.5.1.md) and [v0.5](migration/v0.5.md).
 
 All Markdown documentation belongs under `docs/`. The only root exceptions are the GitHub `README.md` and the `AGENTS.md`/`.AGENT.md` instruction files. Package directories use Go source comments instead of duplicate README files.
