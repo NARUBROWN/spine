@@ -16,27 +16,72 @@ import (
 )
 
 // Binding identifies the platform responsible for each transmission result.
+// Destinations restricts which logical event destinations route to this platform.
+// An empty Destinations slice accepts any destination as a wildcard.
 type Binding struct {
-	Name      string
-	Publisher EventPublisher
+	Name         string
+	Publisher    EventPublisher
+	Destinations []string
+}
+
+type publisherBinding struct {
+	name         string
+	publisher    EventPublisher
+	destinations map[string]struct{}
+}
+
+func (b publisherBinding) accepts(destination string) bool {
+	if len(b.destinations) == 0 {
+		return true
+	}
+	_, ok := b.destinations[destination]
+	return ok
 }
 
 type Publisher struct {
-	bindings  []Binding
-	mu        sync.Mutex
-	closing   bool
-	active    sync.WaitGroup
-	closeOnce sync.Once
-	closeDone chan struct{}
+	bindings       []publisherBinding
+	bindingsByName map[string]int
+	mu             sync.Mutex
+	closing        bool
+	active         sync.WaitGroup
+	closeOnce      sync.Once
+	closeDone      chan struct{}
 }
 
 func NewPublisher(bindings ...Binding) (*Publisher, error) {
+	resolved := make([]publisherBinding, len(bindings))
+	byName := make(map[string]int, len(bindings))
 	for i, binding := range bindings {
 		if isNilEventPublisher(binding.Publisher) {
 			return nil, fmt.Errorf("event publisher[%d] cannot be nil", i)
 		}
+		if strings.TrimSpace(binding.Name) != "" {
+			if _, exists := byName[binding.Name]; exists {
+				return nil, fmt.Errorf("duplicate event publisher name %q", binding.Name)
+			}
+			byName[binding.Name] = i
+		}
+		var destinations map[string]struct{}
+		if len(binding.Destinations) > 0 {
+			destinations = make(map[string]struct{}, len(binding.Destinations))
+			for j, destination := range binding.Destinations {
+				if strings.TrimSpace(destination) == "" {
+					return nil, fmt.Errorf("event publisher[%d] destination[%d] cannot be empty", i, j)
+				}
+				destinations[destination] = struct{}{}
+			}
+		}
+		resolved[i] = publisherBinding{
+			name:         binding.Name,
+			publisher:    binding.Publisher,
+			destinations: destinations,
+		}
 	}
-	return &Publisher{bindings: append([]Binding(nil), bindings...), closeDone: make(chan struct{})}, nil
+	return &Publisher{
+		bindings:       resolved,
+		bindingsByName: byName,
+		closeDone:      make(chan struct{}),
+	}, nil
 }
 
 func isNilEventPublisher(publisher EventPublisher) bool {
@@ -52,8 +97,57 @@ func isNilEventPublisher(publisher EventPublisher) bool {
 	}
 }
 
-// Event serializes once and waits for all platforms, including on partial failure.
-// Failures are joined in registration order and retain their original identity.
+func (p *Publisher) selectBindings(destination string, adapters []string) ([]publisherBinding, error) {
+	if len(adapters) > 0 {
+		targets := make([]publisherBinding, 0, len(adapters))
+		seen := make(map[string]struct{}, len(adapters))
+		for _, name := range adapters {
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("%w: %q", public.ErrUnknownAdapter, name)
+			}
+			index, exists := p.bindingsByName[name]
+			if !exists {
+				return nil, fmt.Errorf("%w: %q", public.ErrUnknownAdapter, name)
+			}
+			if _, duplicate := seen[name]; duplicate {
+				continue
+			}
+			seen[name] = struct{}{}
+			targets = append(targets, p.bindings[index])
+		}
+		for _, binding := range targets {
+			if !binding.accepts(destination) {
+				return nil, fmt.Errorf("%w: %s (%s)", public.ErrDestinationUnrouted, destination, binding.name)
+			}
+		}
+		return targets, nil
+	}
+
+	allMatch := true
+	for _, binding := range p.bindings {
+		if !binding.accepts(destination) {
+			allMatch = false
+			break
+		}
+	}
+	if allMatch {
+		return p.bindings, nil
+	}
+
+	targets := make([]publisherBinding, 0, len(p.bindings))
+	for _, binding := range p.bindings {
+		if binding.accepts(destination) {
+			targets = append(targets, binding)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("%w: %s", public.ErrDestinationUnrouted, destination)
+	}
+	return targets, nil
+}
+
+// Event resolves matching platforms, serializes once, and waits for all selected platforms, including on partial failure.
+// Failures are joined in target order and retain their original identity.
 func (p *Publisher) Event(ctx context.Context, destination string, fields public.Fields, options ...public.Option) error {
 	if ctx == nil {
 		return errors.New("event context is nil")
@@ -81,6 +175,10 @@ func (p *Publisher) Event(ctx context.Context, destination string, fields public
 			option(&settings)
 		}
 	}
+	targets, err := p.selectBindings(destination, settings.Adapters)
+	if err != nil {
+		return err
+	}
 	metadata := maps.Clone(settings.Metadata)
 	if settings.MessageID != "" {
 		if metadata == nil {
@@ -103,23 +201,23 @@ func (p *Publisher) Event(ctx context.Context, destination string, fields public
 		return err
 	}
 	message := eventadapter.Message{EventName: destination, OccurredAt: at, Payload: payload, Metadata: metadata}
-	results := make([]error, len(p.bindings))
+	results := make([]error, len(targets))
 	var wg sync.WaitGroup
-	for index, binding := range p.bindings {
+	for index, binding := range targets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() {
 				if recovered := recover(); recovered != nil {
 					if cause, ok := recovered.(error); ok {
-						results[index] = fmt.Errorf("%s publisher panicked (%s): %w", binding.Name, destination, cause)
+						results[index] = fmt.Errorf("%s publisher panicked (%s): %w", binding.name, destination, cause)
 					} else {
-						results[index] = fmt.Errorf("%s publisher panicked (%s): %v", binding.Name, destination, recovered)
+						results[index] = fmt.Errorf("%s publisher panicked (%s): %v", binding.name, destination, recovered)
 					}
 				}
 			}()
-			if err := binding.Publisher.Publish(ctx, message); err != nil {
-				results[index] = fmt.Errorf("%s publish (%s): %w", binding.Name, destination, err)
+			if err := binding.publisher.Publish(ctx, message); err != nil {
+				results[index] = fmt.Errorf("%s publish (%s): %w", binding.name, destination, err)
 			}
 		}()
 	}

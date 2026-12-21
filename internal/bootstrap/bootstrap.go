@@ -165,11 +165,19 @@ func validate(config Config) ([]configuration.OpenAPIResource, error) {
 		issues = append(issues, configuration.ValidateConsumerRetry(binding.Options.ConsumerRetry, path+".ConsumerRetry")...)
 		issues = append(issues, configuration.ValidateCleanupHistory(binding.Options.PublisherErrorHistory, path+".PublisherErrorHistory")...)
 		issues = append(issues, configuration.ValidateCleanupHistory(binding.Options.ConsumerErrorHistory, path+".ConsumerErrorHistory")...)
+		issues = append(issues, configuration.ValidatePublishDestinations(binding.Options.PublishDestinations, path+".PublishDestinations")...)
 		if binding.Options.SettlementTimeout < 0 {
 			issues = append(issues, configuration.ConfigIssue{Path: path + ".SettlementTimeout", Code: "EVENT_SETTLEMENT_TIMEOUT_INVALID", Message: "Settlement timeout cannot be negative.", Hint: "Use zero for the default or a positive duration."})
 		}
 		if err := eventadapter.ValidateFactory(binding.Factory, eventadapter.Requirements{}); err != nil {
 			adapterErrors = append(adapterErrors, fmt.Errorf("%s (%s): %w", path, binding.Name, err))
+		} else if len(binding.Options.PublishDestinations) > 0 && !binding.Factory.Capabilities().Publish {
+			issues = append(issues, configuration.ConfigIssue{
+				Path:    path + ".PublishDestinations",
+				Code:    "EVENT_PUBLISH_DESTINATIONS_UNSUPPORTED",
+				Message: "Publish destinations cannot be configured on an adapter without publish capability.",
+				Hint:    "Remove WithEventPublishDestinations or enable publishing on the adapter factory.",
+			})
 		}
 	}
 

@@ -350,3 +350,148 @@ func TestConsumerFailureHandlerWiresThroughValidatePrepareAndRun(t *testing.T) {
 		t.Fatalf("builds=%d acks=%d nacks=%d, want 1, 2, 0", builds.Load(), acks.Load(), nacks.Load())
 	}
 }
+
+type destinationSourceFactoryStub struct {
+	eventFactoryStub
+	destinations []string
+}
+
+func (f destinationSourceFactoryStub) PublishDestinations() []string {
+	return f.destinations
+}
+
+type recordingEventPublisher struct {
+	messages chan eventadapter.Message
+	closes   atomic.Int32
+}
+
+func (p *recordingEventPublisher) Publish(_ context.Context, m eventadapter.Message) error {
+	p.messages <- m
+	return nil
+}
+
+func (p *recordingEventPublisher) Close(context.Context) error {
+	p.closes.Add(1)
+	return nil
+}
+
+func TestEventPreflightValidatesPublishDestinations(t *testing.T) {
+	publishFactory := eventFactoryStub{publish: true}
+	consumeOnlyFactory := eventFactoryStub{consume: true}
+
+	if err := Validate(Config{EventAdapters: []EventAdapterBinding{
+		{Name: "kafka", Factory: publishFactory, Options: boot.EventOptions{PublishDestinations: []string{"order.created", "order.completed"}}},
+	}}); err != nil {
+		t.Fatalf("valid publish destinations rejected: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		bindings []EventAdapterBinding
+		wantCode string
+	}{
+		{
+			name: "blank destination",
+			bindings: []EventAdapterBinding{
+				{Name: "kafka", Factory: publishFactory, Options: boot.EventOptions{PublishDestinations: []string{"order.created", " "}}},
+			},
+			wantCode: "EVENT_PUBLISH_DESTINATION_INVALID",
+		},
+		{
+			name: "duplicate destination",
+			bindings: []EventAdapterBinding{
+				{Name: "kafka", Factory: publishFactory, Options: boot.EventOptions{PublishDestinations: []string{"order.created", "order.created"}}},
+			},
+			wantCode: "EVENT_PUBLISH_DESTINATION_DUPLICATE",
+		},
+		{
+			name: "consume only adapter",
+			bindings: []EventAdapterBinding{
+				{Name: "consumer", Factory: consumeOnlyFactory, Options: boot.EventOptions{PublishDestinations: []string{"order.created"}}},
+			},
+			wantCode: "EVENT_PUBLISH_DESTINATIONS_UNSUPPORTED",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Validate(Config{EventAdapters: tc.bindings})
+			if err == nil || !strings.Contains(err.Error(), tc.wantCode) {
+				t.Fatalf("Validate err = %v, want code %s", err, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestPrepareWiresDestinationSourceAndExplicitPublishDestinations(t *testing.T) {
+	kafkaPub := &recordingEventPublisher{messages: make(chan eventadapter.Message, 4)}
+	rabbitPub := &recordingEventPublisher{messages: make(chan eventadapter.Message, 4)}
+	var publisher publicPublish.Publisher
+
+	config := Config{
+		EventAdapters: []EventAdapterBinding{
+			{
+				Name: "kafka",
+				Factory: destinationSourceFactoryStub{
+					eventFactoryStub: eventFactoryStub{
+						publish:   true,
+						publisher: func(context.Context) (eventadapter.Publisher, error) { return kafkaPub, nil },
+					},
+					destinations: []string{"order.created"},
+				},
+			},
+			{
+				Name: "rabbitmq",
+				Factory: destinationSourceFactoryStub{
+					eventFactoryStub: eventFactoryStub{
+						publish:   true,
+						publisher: func(context.Context) (eventadapter.Publisher, error) { return rabbitPub, nil },
+					},
+					destinations: []string{"ignored.from.source"},
+				},
+				// Explicit PublishDestinations takes precedence over DestinationSource.
+				Options: boot.EventOptions{PublishDestinations: []string{"stock.created"}},
+			},
+		},
+		CustomTransports: []core.CustomTransport{callbackTransport{init: func(c core.Container) error {
+			value, err := c.Resolve(reflect.TypeFor[publicPublish.Publisher]())
+			if err == nil {
+				publisher = value.(publicPublish.Publisher)
+			}
+			return err
+		}}},
+	}
+
+	app, err := Prepare(t.Context(), config)
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := app.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if err := publisher.Event(t.Context(), "order.created", publicPublish.Fields{"id": 1}); err != nil {
+		t.Fatalf("order.created publish failed: %v", err)
+	}
+	if err := publisher.Event(t.Context(), "stock.created", publicPublish.Fields{"id": 2}); err != nil {
+		t.Fatalf("stock.created publish failed: %v", err)
+	}
+	if err := publisher.Event(t.Context(), "ignored.from.source", nil); !errors.Is(err, publicPublish.ErrDestinationUnrouted) {
+		t.Fatalf("overridden source destination err = %v, want ErrDestinationUnrouted", err)
+	}
+	if err := publisher.Event(t.Context(), "order.created", nil, publicPublish.WithAdapters("rabbitmq")); !errors.Is(err, publicPublish.ErrDestinationUnrouted) {
+		t.Fatalf("mismatched adapter err = %v, want ErrDestinationUnrouted", err)
+	}
+
+	if len(kafkaPub.messages) != 1 || len(rabbitPub.messages) != 1 {
+		t.Fatalf("unexpected delivery counts: kafka=%d rabbitmq=%d", len(kafkaPub.messages), len(rabbitPub.messages))
+	}
+	if msg := <-kafkaPub.messages; msg.EventName != "order.created" {
+		t.Fatalf("kafka message = %q, want order.created", msg.EventName)
+	}
+	if msg := <-rabbitPub.messages; msg.EventName != "stock.created" {
+		t.Fatalf("rabbitmq message = %q, want stock.created", msg.EventName)
+	}
+}

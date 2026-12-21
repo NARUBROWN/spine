@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	eventadapter "github.com/NARUBROWN/spine/contract/event"
@@ -95,7 +96,11 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 		if isNilHTTPValue(publisher) {
 			return nil, fmt.Errorf("%w: %s returned a nil publisher", eventadapter.ErrInvalidAdapter, binding.Name)
 		}
-		eventPublishers = append(eventPublishers, eventPublish.Binding{Name: binding.Name, Publisher: managed})
+		eventPublishers = append(eventPublishers, eventPublish.Binding{
+			Name:         binding.Name,
+			Publisher:    managed,
+			Destinations: resolvePublishDestinations(binding),
+		})
 	}
 
 	publisher, err := eventPublish.NewPublisher(eventPublishers...)
@@ -448,4 +453,16 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 	application.shutdownHooks = hooks
 	ready = true
 	return application, nil
+}
+
+func resolvePublishDestinations(binding EventAdapterBinding) []string {
+	if len(binding.Options.PublishDestinations) > 0 {
+		return slices.Clone(binding.Options.PublishDestinations)
+	}
+	if source, ok := binding.Factory.(eventadapter.DestinationSource); ok {
+		if destinations := source.PublishDestinations(); len(destinations) > 0 {
+			return slices.Clone(destinations)
+		}
+	}
+	return nil
 }
