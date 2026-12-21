@@ -74,6 +74,25 @@ func (c *Container) Resolve(componentType reflect.Type) (any, error) {
 	return c.resolve(componentType, map[reflect.Type]int{}, nil)
 }
 
+// LookupProvider checks whether componentType has an unambiguous registered constructor
+// without executing any constructors.
+func (c *Container) LookupProvider(componentType reflect.Type) error {
+	if componentType == nil {
+		return errors.New("component type must not be nil")
+	}
+	_, err := c.getProvider(componentType)
+	return err
+}
+
+// ValidateType verifies that componentType and all of its transitive dependencies
+// have registered constructors without circular dependencies, without executing any constructors.
+func (c *Container) ValidateType(componentType reflect.Type) error {
+	if componentType == nil {
+		return errors.New("component type must not be nil")
+	}
+	return c.validateDependencyGraph(componentType, map[reflect.Type]int{}, nil, map[reflect.Type]struct{}{})
+}
+
 func (c *Container) validateDependencyGraph(
 	componentType reflect.Type,
 	stack map[reflect.Type]int,

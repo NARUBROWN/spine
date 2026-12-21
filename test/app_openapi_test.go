@@ -124,6 +124,7 @@ func TestOpenAPIGenerationOnlyRunsWhenEnabled(t *testing.T) {
 func TestOpenAPIResourceUsesPreparedSnapshotAndSkipsBusinessInterceptors(t *testing.T) {
 	app := setupApp()
 	interceptor := &openAPIInterceptor{}
+	app.Constructor(func() *openAPIInterceptor { return interceptor })
 	app.Interceptor(interceptor)
 	h := newTestHandlerFromAppWithOptions(t, app, boot.Options{HTTP: &boot.HTTPOptions{GlobalPrefix: "/api", OpenAPI: boot.OpenAPIOptions{Enabled: true}}})
 	request := func(method, path string) *httptest.ResponseRecorder {

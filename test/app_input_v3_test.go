@@ -146,8 +146,11 @@ func TestHTTPV3MultipartLifetimeThroughActualPipeline(t *testing.T) {
 						}
 					})
 				}))
-				app.Constructor(func() *inputV3Controller { return c })
 				interceptor := &inputV3Interceptor{controller: c, failAfter: failure == "after"}
+				app.Constructor(
+					func() *inputV3Controller { return c },
+					func() *inputV3Interceptor { return interceptor },
+				)
 				if first {
 					app.Route("POST", "/upload", (*inputV3Controller).FormFirst, route.WithInterceptors(interceptor))
 				} else {
@@ -209,8 +212,11 @@ func TestHTTPV3AuthenticationRejectsBeforeCommonBodyRead(t *testing.T) {
 		t.Run(map[bool]string{true: "global", false: "route"}[global], func(t *testing.T) {
 			c := &inputV3Controller{t: t}
 			app := platform.New()
-			app.Constructor(func() *inputV3Controller { return c })
 			i := &inputV3Interceptor{controller: c, reject: true}
+			app.Constructor(
+				func() *inputV3Controller { return c },
+				func() *inputV3Interceptor { return i },
+			)
 			if global {
 				app.Interceptor(i)
 				app.Route("POST", "/upload", (*inputV3Controller).FormFirst)
@@ -268,8 +274,11 @@ func TestHTTPV3InputFailuresPreserveSourceAndCause(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &inputV3Controller{t: t}
 			app := platform.New()
-			app.Constructor(func() *inputV3Controller { return c })
 			interceptor := &inputV3Interceptor{controller: c}
+			app.Constructor(
+				func() *inputV3Controller { return c },
+				func() *inputV3Interceptor { return interceptor },
+			)
 			if tc.files {
 				app.Route("POST", "/input", (*inputV3Controller).FileOnly, route.WithInterceptors(interceptor))
 			} else {

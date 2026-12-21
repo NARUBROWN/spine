@@ -65,7 +65,10 @@ func TestNoContentResponsesAndCompletionOverTCP(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			probe := &noContentProbe{completed: make(chan error, 1)}
 			app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{})))
-			app.Constructor(func() *noContentController { return &noContentController{} })
+			app.Constructor(
+				func() *noContentController { return &noContentController{} },
+				func() *noContentProbe { return probe },
+			)
 			app.InterceptorFor(boot.InterceptorHTTP, probe)
 			app.Route("GET", "/empty", (*noContentController).Empty)
 			app.Route("GET", "/populated", (*noContentController).Populated)
