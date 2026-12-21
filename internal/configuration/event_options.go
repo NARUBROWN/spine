@@ -2,7 +2,9 @@ package configuration
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -56,6 +58,42 @@ type EventOptions struct {
 	// ConsumerFailureHandler는 메시지 디코드, 검증, 실행, 패닉 실패 시 ACK/NACK 결정을 제어합니다.
 	// nil이면 모든 실패를 NACK 처리합니다.
 	ConsumerFailureHandler ConsumerFailureHandler
+	// PublishDestinations는 이 어댑터로 라우팅할 논리 이벤트 목적지 목록입니다.
+	// 비어 있으면 어댑터가 contract/event.DestinationSource를 구현한 경우 그 목록을 사용하고,
+	// 둘 다 비어 있으면 모든 목적지를 받는 와일드카드로 동작합니다.
+	PublishDestinations []string
+}
+
+// ValidatePublishDestinations validates per-adapter publish destination routing rules.
+func ValidatePublishDestinations(destinations []string, prefix string) []ConfigIssue {
+	var issues []ConfigIssue
+	seen := make(map[string]struct{}, len(destinations))
+	for i, destination := range destinations {
+		itemPath := fmt.Sprintf("%s[%d]", prefix, i)
+		if prefix == "" {
+			itemPath = fmt.Sprintf("[%d]", i)
+		}
+		if strings.TrimSpace(destination) == "" {
+			issues = append(issues, ConfigIssue{
+				Path:    itemPath,
+				Code:    "EVENT_PUBLISH_DESTINATION_INVALID",
+				Message: "Publish destination cannot be empty.",
+				Hint:    "Provide a non-empty logical destination name.",
+			})
+			continue
+		}
+		if _, exists := seen[destination]; exists {
+			issues = append(issues, ConfigIssue{
+				Path:    itemPath,
+				Code:    "EVENT_PUBLISH_DESTINATION_DUPLICATE",
+				Message: fmt.Sprintf("Publish destination %q is listed more than once.", destination),
+				Hint:    "List each logical publish destination only once per adapter.",
+			})
+			continue
+		}
+		seen[destination] = struct{}{}
+	}
+	return issues
 }
 
 const (

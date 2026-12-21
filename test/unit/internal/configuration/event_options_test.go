@@ -38,3 +38,26 @@ func TestCleanupErrorHistoryOptionsRejectNegativeBounds(t *testing.T) {
 		t.Fatal(issues)
 	}
 }
+
+func TestValidatePublishDestinationsRejectsEmptyAndDuplicateEntries(t *testing.T) {
+	if issues := ValidatePublishDestinations(nil, "EventAdapters[0].PublishDestinations"); len(issues) != 0 {
+		t.Fatalf("unexpected issues for nil destinations: %+v", issues)
+	}
+	if issues := ValidatePublishDestinations([]string{"order.created", "order.completed"}, "EventAdapters[0].PublishDestinations"); len(issues) != 0 {
+		t.Fatalf("unexpected issues for valid destinations: %+v", issues)
+	}
+
+	issues := ValidatePublishDestinations([]string{"order.created", " ", "", "order.created"}, "EventAdapters[0].PublishDestinations")
+	if len(issues) != 3 {
+		t.Fatalf("issues = %+v, want 3", issues)
+	}
+	if issues[0].Path != "EventAdapters[0].PublishDestinations[1]" || issues[0].Code != "EVENT_PUBLISH_DESTINATION_INVALID" {
+		t.Fatalf("unexpected first issue: %+v", issues[0])
+	}
+	if issues[1].Path != "EventAdapters[0].PublishDestinations[2]" || issues[1].Code != "EVENT_PUBLISH_DESTINATION_INVALID" {
+		t.Fatalf("unexpected second issue: %+v", issues[1])
+	}
+	if issues[2].Path != "EventAdapters[0].PublishDestinations[3]" || issues[2].Code != "EVENT_PUBLISH_DESTINATION_DUPLICATE" {
+		t.Fatalf("unexpected third issue: %+v", issues[2])
+	}
+}
