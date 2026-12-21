@@ -361,8 +361,11 @@ func TestMultipartOrderAndLifetimeOnBothPlatforms(t *testing.T) {
 							}
 						}
 					}})))
-					app.Constructor(func() *uploadController { return c })
 					interceptor := &uploadInterceptor{controller: c}
+					app.Constructor(
+						func() *uploadController { return c },
+						func() *uploadInterceptor { return interceptor },
+					)
 					if first {
 						app.Route("POST", "/upload", (*uploadController).FormFirst, route.WithInterceptors(interceptor))
 					} else {
@@ -405,8 +408,11 @@ func TestAuthenticationDoesNotReadBodyOverTCP(t *testing.T) {
 				done := make(chan struct{})
 				c := &uploadController{t: t}
 				app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{before: func(r *http.Request) { r.Body = countingBody{r.Body, &reads} }, after: func(*http.Request) { close(done) }})))
-				app.Constructor(func() *uploadController { return c })
 				interceptor := &uploadInterceptor{controller: c, reject: true}
+				app.Constructor(
+					func() *uploadController { return c },
+					func() *uploadInterceptor { return interceptor },
+				)
 				if global {
 					app.Interceptor(interceptor)
 					app.Route("POST", "/upload", (*uploadController).FormFirst)

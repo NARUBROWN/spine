@@ -12,7 +12,6 @@ import (
 	eventadapter "github.com/NARUBROWN/spine/contract/event"
 	adapter "github.com/NARUBROWN/spine/contract/http"
 	wsadapter "github.com/NARUBROWN/spine/contract/websocket"
-	"github.com/NARUBROWN/spine/core"
 	"github.com/NARUBROWN/spine/internal/configuration"
 	"github.com/NARUBROWN/spine/internal/container"
 	"github.com/NARUBROWN/spine/internal/endpoint"
@@ -213,34 +212,15 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 				return nil, err
 			}
 
-			resolved := make([]core.Interceptor, len(route.Interceptors))
-			for i, interceptor := range route.Interceptors {
+			resolved, err := resolveInterceptors(container, route.Interceptors, false)
+			if err != nil {
+				return nil, fmt.Errorf("[Bootstrap] failed to resolve route interceptors: %w", err)
+			}
+			for _, interceptor := range resolved {
 				interceptorType := reflect.TypeOf(interceptor)
-				if interceptorType == nil {
-					return nil, fmt.Errorf("[Bootstrap] route interceptor[%d] is nil", i)
-				}
-				value := reflect.ValueOf(interceptor)
-
-				// 같은 타입의 인터셉터 로깅은 한 번만 남긴다.
-				logged := loggedRouteInterceptors[interceptorType]
-
-				if interceptorType.Kind() == reflect.Pointer && value.IsNil() {
-					if !logged {
-						logger.Info("created route interceptor from container", "component", "bootstrap", "interceptor", interceptorType.Elem().Name())
-						loggedRouteInterceptors[interceptorType] = true
-					}
-
-					inst, err := container.Resolve(interceptorType)
-					if err != nil {
-						return nil, fmt.Errorf("[Bootstrap] failed to create route interceptor: %w", err)
-					}
-					resolved[i] = inst.(core.Interceptor)
-				} else {
-					if !logged {
-						logger.Info("using route interceptor instance", "component", "bootstrap", "interceptor", fmt.Sprintf("%T", interceptor))
-						loggedRouteInterceptors[interceptorType] = true
-					}
-					resolved[i] = interceptor
+				if !loggedRouteInterceptors[interceptorType] {
+					logger.Info("resolved route interceptor from container", "component", "bootstrap", "interceptor", interceptorType.String())
+					loggedRouteInterceptors[interceptorType] = true
 				}
 			}
 

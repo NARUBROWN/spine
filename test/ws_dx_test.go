@@ -352,7 +352,10 @@ func TestWSDXRejectsIncompatibleHandshakeAuthBeforeServing(t *testing.T) {
 	for _, route := range []bool{false, true} {
 		t.Run(fmt.Sprint(route), func(t *testing.T) {
 			app := spine.New(echo.Option(), gorilla.Option())
-			app.Constructor(func() *legacyHandshakeController { return &legacyHandshakeController{route: route} })
+			app.Constructor(
+				func() *legacyHandshakeController { return &legacyHandshakeController{route: route} },
+				func() *legacyHandshakeAuth { return &legacyHandshakeAuth{} },
+			)
 			if !route {
 				app.WebSocketInterceptor(&legacyHandshakeAuth{})
 			}
@@ -394,9 +397,12 @@ func TestWSDX_RejectsMismatchedInterceptorRegistration(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			app := spine.New(echo.Option(), gorilla.Option())
-			app.Constructor(func() *dxInvalidController {
-				return &dxInvalidController{variant: tt.controllerVariant}
-			})
+			app.Constructor(
+				func() *dxInvalidController {
+					return &dxInvalidController{variant: tt.controllerVariant}
+				},
+				func() *responseBaselineInterceptor { return &responseBaselineInterceptor{} },
+			)
 			if tt.register != nil {
 				tt.register(app)
 			}

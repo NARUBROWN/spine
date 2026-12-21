@@ -118,12 +118,8 @@ func validateCollectedRoutes(config Config, resources []configuration.OpenAPIRes
 			return err
 		}
 		paths[spec.Method] = append(paths[spec.Method], path)
-		for i, interceptor := range spec.Interceptors {
-			if reflect.TypeOf(interceptor) == nil {
-				return fmt.Errorf("%s.Interceptors[%d] is nil", prefix, i)
-			}
-		}
 	}
+	issues = append(issues, routeInterceptorRegistrationIssues(config)...)
 	return configuration.ValidationError(issues...)
 }
 

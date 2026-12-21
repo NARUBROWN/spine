@@ -186,8 +186,11 @@ func TestHTTPSAuthenticationAndBodyLimit(t *testing.T) {
 				done := make(chan struct{})
 				c := &uploadController{t: t}
 				app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{before: func(r *http.Request) { r.Body = countingBody{r.Body, &reads} }, after: func(*http.Request) { close(done) }})))
-				app.Constructor(func() *uploadController { return c })
 				interceptor := &uploadInterceptor{controller: c, reject: reject}
+				app.Constructor(
+					func() *uploadController { return c },
+					func() *uploadInterceptor { return interceptor },
+				)
 				app.Route("POST", "/upload", (*uploadController).FormFirst, route.WithInterceptors(interceptor))
 				url, client := tlsServer(t, prepare(t, app, boot.HTTPOptions{TLS: config, MaxBodyBytes: 32}), trust)
 				body, media := multipartPayload(t)
@@ -240,8 +243,11 @@ func TestHTTPSMultipartLifetimeAndNativeDrain(t *testing.T) {
 				entered <- r.Context()
 				<-release
 			}})))
-			app.Constructor(func() *uploadController { return c })
-			app.Route("POST", "/upload", (*uploadController).FilesFirst, route.WithInterceptors(&uploadInterceptor{controller: c}))
+			app.Constructor(
+				func() *uploadController { return c },
+				func() *uploadInterceptor { return &uploadInterceptor{controller: c} },
+			)
+			app.Route("POST", "/upload", (*uploadController).FilesFirst, route.WithInterceptors(&uploadInterceptor{}))
 			p := prepare(t, app, boot.HTTPOptions{TLS: config, MultipartMemoryBytes: 1})
 			url, client := tlsServer(t, p, trust)
 			t.Cleanup(unblock)

@@ -11,7 +11,9 @@ import (
 
 	eventadapter "github.com/NARUBROWN/spine/contract/event"
 	"github.com/NARUBROWN/spine/core"
+	"github.com/NARUBROWN/spine/interceptor/cors"
 	"github.com/NARUBROWN/spine/pkg/boot"
+	"github.com/NARUBROWN/spine/pkg/constructor"
 	"github.com/NARUBROWN/spine/pkg/event/publish"
 	contextapi "github.com/NARUBROWN/spine/pkg/spine"
 )
@@ -227,4 +229,60 @@ func TestWithEventPublishDestinationsConfiguresAndRoutesAcrossBrokers(t *testing
 	if err := consumeOnlyApp.Validate(boot.Options{}); err == nil || !strings.Contains(err.Error(), "EVENT_PUBLISH_DESTINATIONS_UNSUPPORTED") {
 		t.Fatalf("consume-only adapter Validate err = %v, want EVENT_PUBLISH_DESTINATIONS_UNSUPPORTED", err)
 	}
+}
+
+type appTestInterceptorDep struct{}
+
+type appTestDIInterceptor struct{ dep *appTestInterceptorDep }
+
+func (*appTestDIInterceptor) Constructor(dep *appTestInterceptorDep) *appTestDIInterceptor {
+	return &appTestDIInterceptor{dep: dep}
+}
+func (*appTestDIInterceptor) PreHandle(contextapi.Ctx, core.HandlerMeta) error { return nil }
+func (*appTestDIInterceptor) PostHandle(contextapi.Ctx, core.HandlerMeta)      {}
+func (*appTestDIInterceptor) BeforeResponse(contextapi.Ctx, core.HandlerMeta, error) error {
+	return nil
+}
+func (*appTestDIInterceptor) AfterCompletion(contextapi.Ctx, core.HandlerMeta, error) {}
+
+func TestAppValidateInterceptorDIContract(t *testing.T) {
+	t.Run("unregistered non-nil and typed-nil rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			marker core.Interceptor
+		}{
+			{"non-nil", &appTestInterceptor{}},
+			{"typed-nil", (*appTestInterceptor)(nil)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				application := New()
+				application.InterceptorFor(boot.InterceptorHTTP, tc.marker)
+				err := application.Validate(boot.Options{})
+				if err == nil || !strings.Contains(err.Error(), "INTERCEPTOR_UNREGISTERED") {
+					t.Fatalf("Validate error = %v, want INTERCEPTOR_UNREGISTERED", err)
+				}
+			})
+		}
+	})
+
+	t.Run("registered with missing dependency rejected", func(t *testing.T) {
+		application := New()
+		application.Constructor(constructor.Interceptor(&appTestDIInterceptor{}))
+		application.InterceptorFor(boot.InterceptorHTTP, &appTestDIInterceptor{})
+		err := application.Validate(boot.Options{})
+		if err == nil || !strings.Contains(err.Error(), "COMPONENT_DEPENDENCIES_INVALID") {
+			t.Fatalf("Validate error = %v, want dependency error", err)
+		}
+	})
+
+	t.Run("built-in CORS via constructor.Custom validates cleanly", func(t *testing.T) {
+		application := New()
+		application.Constructor(constructor.Custom(func() (*cors.CORSInterceptor, error) {
+			return cors.NewValidated(cors.Config{AllowOrigins: []string{"https://app.example"}})
+		}))
+		application.InterceptorFor(boot.InterceptorHTTP, (*cors.CORSInterceptor)(nil))
+		if err := application.Validate(boot.Options{}); err != nil {
+			t.Fatalf("Validate failed for custom CORS interceptor: %v", err)
+		}
+	})
 }

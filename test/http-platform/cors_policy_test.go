@@ -62,7 +62,12 @@ func TestCORSPolicyRealHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{})))
-			app.Constructor(func() *corsProbe { return probe })
+			app.Constructor(
+				func() *corsProbe { return probe },
+				func() *varyProbe { return &varyProbe{} },
+				func() *cors.CORSInterceptor { return policy },
+				func() *corsAuthProbe { return auth },
+			)
 			app.InterceptorFor(boot.InterceptorHTTP, &varyProbe{}, policy, auth)
 			app.Route("GET", "/resource", (*corsProbe).Resource)
 			app.Route("OPTIONS", "/resource", (*corsProbe).Options)
@@ -150,7 +155,10 @@ func TestCORSRoutePolicyRequiresExplicitOptions(t *testing.T) {
 			probe := &corsProbe{}
 			policy := cors.New(cors.Config{AllowOrigins: []string{"https://app.example"}, AllowMethods: []string{"GET"}})
 			app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{})))
-			app.Constructor(func() *corsProbe { return probe })
+			app.Constructor(
+				func() *corsProbe { return probe },
+				func() *cors.CORSInterceptor { return policy },
+			)
 			app.Route("GET", "/implicit", (*corsProbe).Resource, route.WithInterceptors(policy))
 			app.Route("GET", "/explicit", (*corsProbe).Resource, route.WithInterceptors(policy))
 			app.Route("OPTIONS", "/explicit", (*corsProbe).Options, route.WithInterceptors(policy))

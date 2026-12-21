@@ -60,6 +60,7 @@ func TestAppIntegration_NativeRouteBaseline(t *testing.T) {
 				return ctx.String(200, strconv.Itoa(len(content)))
 			})
 		}))
+	app.Constructor(func() *transportBaselineCounter { return counter })
 	app.InterceptorFor(boot.InterceptorHTTP, counter)
 
 	handler := newHTTPBaselineHandler(t, app, boot.HTTPOptions{GlobalPrefix: "/api", MaxBodyBytes: 32})
@@ -111,6 +112,7 @@ func TestAppIntegration_WebSocketMountBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	counter := &transportBaselineCounter{}
+	app.Constructor(func() *transportBaselineCounter { return counter })
 	app.InterceptorFor(boot.InterceptorHTTP, counter)
 	handler := newHTTPBaselineHandler(t, app, boot.HTTPOptions{GlobalPrefix: "/api"})
 	server := httptest.NewServer(handler)

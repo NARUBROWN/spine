@@ -26,6 +26,7 @@ import (
 	spineRouter "github.com/NARUBROWN/spine/internal/router"
 	"github.com/NARUBROWN/spine/internal/ws"
 	wsResolver "github.com/NARUBROWN/spine/internal/ws/resolver"
+	publicPublish "github.com/NARUBROWN/spine/pkg/event/publish"
 	"github.com/NARUBROWN/spine/pkg/spine"
 	publicWS "github.com/NARUBROWN/spine/pkg/ws"
 )
@@ -79,12 +80,6 @@ type EventAdapterBinding struct {
 type InterceptorBinding struct {
 	Interceptor core.Interceptor
 	Scope       configuration.InterceptorScope
-}
-
-type interceptorIdentity struct {
-	typeOf      reflect.Type
-	pointer     uintptr
-	placeholder bool
 }
 
 type containerFacade struct {
@@ -231,13 +226,14 @@ func validate(config Config) ([]configuration.OpenAPIResource, error) {
 	for i, binding := range bindings {
 		path := fmt.Sprintf("Interceptors[%d]", i)
 		if reflect.TypeOf(binding.Interceptor) == nil {
-			issues = append(issues, configuration.ConfigIssue{Path: path, Code: "INTERCEPTOR_NIL", Message: "Global interceptor is nil.", Hint: "Remove the nil entry or provide an interceptor instance."})
+			issues = append(issues, configuration.ConfigIssue{Path: path, Code: "INTERCEPTOR_NIL", Message: "Global interceptor is nil.", Hint: "Remove the nil entry or provide an interceptor type marker."})
 		}
 		if binding.Scope == 0 || binding.Scope&^configuration.InterceptorAll != 0 {
 			issues = append(issues, configuration.ConfigIssue{Path: path + ".Scope", Code: "INTERCEPTOR_SCOPE_INVALID", Message: "Interceptor transport scope is invalid.", Hint: "Use boot.InterceptorHTTP for HTTP and app.WebSocketInterceptor for WebSocket."})
 		}
 	}
 	issues = append(issues, webSocketInterceptorIssues(config)...)
+	issues = append(issues, interceptorRegistrationIssues(config)...)
 	if err := configuration.ValidationError(issues...); err != nil {
 		return nil, err
 	}
@@ -325,6 +321,96 @@ func webSocketInterceptorIssues(config Config) []configuration.ConfigIssue {
 	return issues
 }
 
+func validationContainer(constructors []any) *container.Container {
+	ctr := container.New()
+	_ = ctr.RegisterConstructor(func() publicPublish.Publisher { return nil })
+	_ = ctr.RegisterConstructor(func() publicWS.Sender { return nil })
+	for _, fn := range constructors {
+		_ = ctr.RegisterConstructor(fn)
+	}
+	return ctr
+}
+
+func validateInterceptorMarker(ctr *container.Container, interceptor any, path string, nilMessage string) []configuration.ConfigIssue {
+	t := reflect.TypeOf(interceptor)
+	if t == nil {
+		if nilMessage == "" {
+			return nil
+		}
+		return []configuration.ConfigIssue{{
+			Path:    path,
+			Code:    "INTERCEPTOR_NIL",
+			Message: nilMessage,
+			Hint:    "Remove the nil entry or provide an interceptor type marker.",
+		}}
+	}
+	if err := ctr.LookupProvider(t); err != nil {
+		return []configuration.ConfigIssue{{
+			Path:    path,
+			Code:    "INTERCEPTOR_UNREGISTERED",
+			Message: fmt.Sprintf("Interceptor %s is not registered in the container: %v.", t, err),
+			Hint:    "Register the interceptor in app.Constructor(...) with constructor.Interceptor or constructor.Custom.",
+		}}
+	}
+	if err := ctr.ValidateType(t); err != nil {
+		return []configuration.ConfigIssue{{
+			Path:    path,
+			Code:    "INTERCEPTOR_DEPENDENCIES_INVALID",
+			Message: fmt.Sprintf("Interceptor %s has invalid container dependencies: %v.", t, err),
+			Hint:    "Register all required dependencies in app.Constructor(...) and remove circular dependencies.",
+		}}
+	}
+	return nil
+}
+
+func interceptorRegistrationIssues(config Config) []configuration.ConfigIssue {
+	ctr := validationContainer(config.Constructors)
+	var issues []configuration.ConfigIssue
+
+	for i, interceptor := range config.Interceptors {
+		issues = append(issues, validateInterceptorMarker(ctr, interceptor, fmt.Sprintf("Interceptors[%d]", i), "")...)
+	}
+	offset := len(config.Interceptors)
+	for i, binding := range config.ScopedInterceptors {
+		issues = append(issues, validateInterceptorMarker(ctr, binding.Interceptor, fmt.Sprintf("Interceptors[%d]", offset+i), "")...)
+	}
+	for i, interceptor := range config.WebSocketInterceptors {
+		issues = append(issues, validateInterceptorMarker(ctr, interceptor, fmt.Sprintf("WebSocketInterceptors[%d]", i), "")...)
+	}
+	for i, interceptor := range config.WebSocketUpgradeInterceptors {
+		issues = append(issues, validateInterceptorMarker(ctr, interceptor, fmt.Sprintf("WebSocketUpgradeInterceptors[%d]", i), "")...)
+	}
+	issues = append(issues, routeInterceptorRegistrationIssuesWithContainer(ctr, config)...)
+	return issues
+}
+
+func routeInterceptorRegistrationIssues(config Config) []configuration.ConfigIssue {
+	return routeInterceptorRegistrationIssuesWithContainer(validationContainer(config.Constructors), config)
+}
+
+func routeInterceptorRegistrationIssuesWithContainer(ctr *container.Container, config Config) []configuration.ConfigIssue {
+	var issues []configuration.ConfigIssue
+	for i, route := range config.Routes {
+		for j, interceptor := range route.Interceptors {
+			path := fmt.Sprintf("Routes[%d].Interceptors[%d]", i, j)
+			issues = append(issues, validateInterceptorMarker(ctr, interceptor, path, "Route interceptor is nil.")...)
+		}
+	}
+	if config.WebSocketRegistry != nil {
+		for i, reg := range config.WebSocketRegistry.Registrations() {
+			for j, interceptor := range reg.Interceptors {
+				path := fmt.Sprintf("WebSockets[%d].Interceptors[%d]", i, j)
+				issues = append(issues, validateInterceptorMarker(ctr, interceptor, path, "WebSocket route interceptor is nil.")...)
+			}
+			for j, interceptor := range reg.UpgradeInterceptors {
+				path := fmt.Sprintf("WebSockets[%d].UpgradeInterceptors[%d]", i, j)
+				issues = append(issues, validateInterceptorMarker(ctr, interceptor, path, "WebSocket route upgrade interceptor is nil.")...)
+			}
+		}
+	}
+	return issues
+}
+
 func resolveGlobalInterceptors(ctr *container.Container, config Config) ([]core.Interceptor, error) {
 	bindings := make([]core.Interceptor, 0, len(config.Interceptors)+len(config.ScopedInterceptors))
 	bindings = append(bindings, config.Interceptors...)
@@ -336,10 +422,11 @@ func resolveGlobalInterceptors(ctr *container.Container, config Config) ([]core.
 	return resolveInterceptors(ctr, bindings, true)
 }
 
-// resolveInterceptors resolves typed-nil registrations without changing the registered order.
+// resolveInterceptors resolves every registered interceptor marker from the container
+// without changing the registered order.
 func resolveInterceptors[T any](ctr *container.Container, interceptors []T, deduplicate bool) ([]T, error) {
 	resolved := make([]T, 0, len(interceptors))
-	seen := make(map[interceptorIdentity]bool)
+	seen := make(map[reflect.Type]bool)
 	for i, interceptor := range interceptors {
 		t := reflect.TypeOf(interceptor)
 		if t == nil {
@@ -353,14 +440,15 @@ func resolveInterceptors[T any](ctr *container.Container, interceptors []T, dedu
 				seen[identity] = true
 			}
 		}
-		if t.Kind() == reflect.Pointer && reflect.ValueOf(interceptor).IsNil() {
-			instance, err := ctr.Resolve(t)
-			if err != nil {
-				return nil, fmt.Errorf("resolve interceptor[%d]: %w", i, err)
-			}
-			interceptor = instance.(T)
+		instance, err := ctr.Resolve(t)
+		if err != nil {
+			return nil, fmt.Errorf("resolve interceptor[%d]: %w", i, err)
 		}
-		resolved = append(resolved, interceptor)
+		typed, ok := instance.(T)
+		if !ok {
+			return nil, fmt.Errorf("resolve interceptor[%d]: resolved %T does not implement %v", i, instance, reflect.TypeFor[T]())
+		}
+		resolved = append(resolved, typed)
 	}
 	return resolved, nil
 }
@@ -377,19 +465,13 @@ func rejectLegacyHandshakeHook(interceptors []core.WebSocketInterceptor) error {
 	return nil
 }
 
-// globalInterceptorIdentity는 Go에서 실제 인스턴스의 정체성을 보존할 수 있을 때만
-// 식별 정보를 반환합니다. 값이 같은 비포인터 인터셉터도 별도 등록일 수 있으므로
-// 의도적으로 중복 제거하지 않습니다.
-func globalInterceptorIdentity(interceptor any) (interceptorIdentity, bool) {
+// globalInterceptorIdentity는 DI 컨테이너 싱글톤 정체성에 맞춰 타입으로 중복을 식별합니다.
+func globalInterceptorIdentity(interceptor any) (reflect.Type, bool) {
 	t := reflect.TypeOf(interceptor)
-	if t == nil || t.Kind() != reflect.Pointer {
-		return interceptorIdentity{}, false
+	if t == nil {
+		return nil, false
 	}
-	v := reflect.ValueOf(interceptor)
-	if v.IsNil() {
-		return interceptorIdentity{typeOf: t, placeholder: true}, true
-	}
-	return interceptorIdentity{typeOf: t, pointer: v.Pointer()}, true
+	return t, true
 }
 
 func joinPath(prefix, path string) (string, error) {
