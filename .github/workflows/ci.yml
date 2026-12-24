@@ -47,8 +47,17 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+          fetch-depth: 2
       - run: node scripts/release/branch_flow.cjs
         working-directory: .
+      - name: Require the candidate tree on direct promotions
+        if: github.event_name == 'pull_request' && ((github.base_ref == 'rc' && github.head_ref == 'preview') || (github.base_ref == 'main' && github.head_ref == 'rc'))
+        working-directory: .
+        env:
+          CANDIDATE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD^2)" = "$CANDIDATE"
+          git diff --exit-code "$CANDIDATE" HEAD --
 
   quality:
     needs: branch-direction

@@ -1,4 +1,4 @@
-> This translation preserves the earlier README. Use the [English documentation](../README.md) for the current source API targeting `v0.7.6`.
+> This translation preserves the earlier README. Use the [English documentation](../README.md) for the current source API targeting `v0.8.0`.
 
 <p align="center">
   <a href="../ko/README.md">한국어</a> | <a href="../../README.md">English</a> | <a href="../ja/README.md">日本語</a> | <a href="../zh-Hans/README.md">简体中文</a> | 繁體中文

@@ -70,3 +70,30 @@ func TestPromotionProvenance(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectPromotionRequiresExactCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		head, tree string
+		valid      bool
+	}{
+		{"candidate", "verified", true},
+		{"later", "verified", false},
+		{"candidate", "other", false},
+	} {
+		t.Run(tc.head+"-"+tc.tree, func(t *testing.T) {
+			// The two mock trees deliberately have the same normalized fingerprint.
+			repo := promotionRepo{
+				"git/commits/candidate":            `{"tree":{"sha":"verified"}}`,
+				"git/commits/merge":                fmt.Sprintf(`{"parents":[{"sha":"main"},{"sha":%q}],"tree":{"sha":%q}}`, tc.head, tc.tree),
+				"compare/candidate...later":        `{"status":"ahead"}`,
+				"git/trees/verified?recursive=1":   `{"tree":[]}`,
+				"git/trees/other?recursive=1":      `{"tree":[]}`,
+				"commits/merge/pulls?per_page=100": `[{"number":1,"merged_at":"2026-12-14","merge_commit_sha":"merge","base":{"ref":"main"},"head":{"ref":"rc","repo":{"full_name":"NARUBROWN/spine"}}}]`,
+			}
+			_, err := promotion(repo, "NARUBROWN/spine", "merge", "candidate", "main", "rc", "v0.9.0")
+			if tc.valid && err != nil || !tc.valid && (err == nil || !strings.Contains(err.Error(), "Direct promotion")) {
+				t.Fatalf("unexpected promotion result: %v", err)
+			}
+		})
+	}
+}

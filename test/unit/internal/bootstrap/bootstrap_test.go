@@ -572,7 +572,8 @@ func TestRun_NilGlobalInterceptorReturnsError(t *testing.T) {
 
 func TestValidate_RejectsInvalidInterceptorScopeBeforeStartup(t *testing.T) {
 	err := Validate(Config{
-		HTTP: &boot.HTTPOptions{},
+		HTTP:         &boot.HTTPOptions{},
+		Constructors: []any{func() *bootstrapTestInterceptor { return &bootstrapTestInterceptor{} }},
 		ScopedInterceptors: []InterceptorBinding{{
 			Interceptor: &bootstrapTestInterceptor{},
 			Scope:       boot.InterceptorScope(1 << 7),
@@ -587,24 +588,29 @@ func TestValidate_RejectsInvalidInterceptorScopeBeforeStartup(t *testing.T) {
 	}
 }
 
-func TestSpineVersionMatchesV076(t *testing.T) {
-	if spineVersion != "v0.7.6" {
-		t.Fatalf("runtime version = %q, want v0.7.6", spineVersion)
+func TestSpineVersionMatchesV080(t *testing.T) {
+	if spineVersion != "v0.8.0" {
+		t.Fatalf("runtime version = %q, want v0.8.0", spineVersion)
 	}
 }
 
-func TestResolveGlobalInterceptorsKeepsDistinctHTTPInstances(t *testing.T) {
+func TestResolveGlobalInterceptorsResolvesAndDeduplicatesByType(t *testing.T) {
+	ctr := container.New()
+	singleton := &bootstrapTestInterceptor{}
+	if err := ctr.RegisterConstructor(func() *bootstrapTestInterceptor { return singleton }); err != nil {
+		t.Fatal(err)
+	}
 	first := &bootstrapTestInterceptor{}
-	second := &bootstrapTestInterceptor{}
-	resolved, err := resolveGlobalInterceptors(container.New(), Config{
-		Interceptors:       []core.Interceptor{first, second},
-		ScopedInterceptors: []InterceptorBinding{{Interceptor: first, Scope: boot.InterceptorHTTP}},
+	var typedNil *bootstrapTestInterceptor
+	resolved, err := resolveGlobalInterceptors(ctr, Config{
+		Interceptors:       []core.Interceptor{first, typedNil},
+		ScopedInterceptors: []InterceptorBinding{{Interceptor: &bootstrapTestInterceptor{}, Scope: boot.InterceptorHTTP}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resolved) != 2 || resolved[0] != first || resolved[1] != second {
-		t.Fatalf("resolved HTTP interceptors = %v", resolved)
+	if len(resolved) != 1 || resolved[0] != singleton {
+		t.Fatalf("resolved HTTP interceptors = %v, want single container instance %p", resolved, singleton)
 	}
 }
 

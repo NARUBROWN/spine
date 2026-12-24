@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -186,8 +186,11 @@ func TestHTTPSAuthenticationAndBodyLimit(t *testing.T) {
 				done := make(chan struct{})
 				c := &uploadController{t: t}
 				app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{before: func(r *http.Request) { r.Body = countingBody{r.Body, &reads} }, after: func(*http.Request) { close(done) }})))
-				app.Constructor(func() *uploadController { return c })
 				interceptor := &uploadInterceptor{controller: c, reject: reject}
+				app.Constructor(
+					func() *uploadController { return c },
+					func() *uploadInterceptor { return interceptor },
+				)
 				app.Route("POST", "/upload", (*uploadController).FormFirst, route.WithInterceptors(interceptor))
 				url, client := tlsServer(t, prepare(t, app, boot.HTTPOptions{TLS: config, MaxBodyBytes: 32}), trust)
 				body, media := multipartPayload(t)
@@ -240,8 +243,11 @@ func TestHTTPSMultipartLifetimeAndNativeDrain(t *testing.T) {
 				entered <- r.Context()
 				<-release
 			}})))
-			app.Constructor(func() *uploadController { return c })
-			app.Route("POST", "/upload", (*uploadController).FilesFirst, route.WithInterceptors(&uploadInterceptor{controller: c}))
+			app.Constructor(
+				func() *uploadController { return c },
+				func() *uploadInterceptor { return &uploadInterceptor{controller: c} },
+			)
+			app.Route("POST", "/upload", (*uploadController).FilesFirst, route.WithInterceptors(&uploadInterceptor{}))
 			p := prepare(t, app, boot.HTTPOptions{TLS: config, MultipartMemoryBytes: 1})
 			url, client := tlsServer(t, p, trust)
 			t.Cleanup(unblock)
@@ -287,8 +293,6 @@ func TestHTTPSMultipartLifetimeAndNativeDrain(t *testing.T) {
 	}
 }
 
-type logWriter func([]byte) (int, error)
-
 type tlsCancelController struct {
 	entered  chan struct{}
 	canceled chan struct{}
@@ -324,33 +328,48 @@ func TestTLSClientDisconnectCancelsRequest(t *testing.T) {
 	}
 }
 
-func (f logWriter) Write(p []byte) (int, error) { return f(p) }
+type openAPILogCapture struct {
+	urls chan string
+}
+
+func (c *openAPILogCapture) Enabled(context.Context, slog.Level) bool { return true }
+func (c *openAPILogCapture) Handle(_ context.Context, record slog.Record) error {
+	var component, value string
+	record.Attrs(func(attr slog.Attr) bool {
+		switch attr.Key {
+		case "component":
+			component = attr.Value.String()
+		case "url":
+			value = attr.Value.String()
+		}
+		return true
+	})
+	if component == "openapi" && value != "" {
+		select {
+		case c.urls <- value:
+		default:
+		}
+	}
+	return nil
+}
+func (c *openAPILogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *openAPILogCapture) WithGroup(string) slog.Handler      { return c }
 
 func TestRunContextStartsHTTPSAndReportsHTTPSOpenAPIURL(t *testing.T) {
 	for _, engine := range []string{"echo", "nethttp"} {
 		t.Run(engine, func(t *testing.T) {
 			config, trust := tlsMaterial(t)
-			app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{})))
+			urls := make(chan string, 1)
+			app := spine.New(
+				spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{})),
+				spine.WithLogger(slog.New(&openAPILogCapture{urls: urls})),
+			)
 			app.Constructor(func() *inputController { return &inputController{} })
 			app.Route("POST", "/body", (*inputController).Body)
-			urls := make(chan string, 1)
-			original := log.Writer()
-			log.SetOutput(logWriter(func(p []byte) (int, error) {
-				text := string(p)
-				if i := strings.Index(text, "[OpenAPI] "); i >= 0 {
-					value := strings.TrimSpace(text[i+len("[OpenAPI] "):])
-					select {
-					case urls <- value:
-					default:
-					}
-				}
-				return len(p), nil
-			}))
-			t.Cleanup(func() { log.SetOutput(original) })
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			go func() {
-				done <- app.RunContext(ctx, boot.Options{Address: "127.0.0.1:0", EnableGracefulShutdown: true, HTTP: &boot.HTTPOptions{TLS: config, OpenAPI: boot.OpenAPIOptions{Enabled: true}}})
+				done <- app.RunContext(ctx, boot.Options{Address: "127.0.0.1:0", EnableGracefulShutdown: true, DisableBanner: true, HTTP: &boot.HTTPOptions{TLS: config, OpenAPI: boot.OpenAPIOptions{Enabled: true}}})
 			}()
 			t.Cleanup(func() {
 				cancel()

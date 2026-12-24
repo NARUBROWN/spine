@@ -16,6 +16,7 @@ import (
 func TestOpenAPIUIEmbedsAssetsAndPreservesBusinessPipeline(t *testing.T) {
 	app := setupApp()
 	interceptor := &openAPIInterceptor{}
+	app.Constructor(func() *openAPIInterceptor { return interceptor })
 	app.Interceptor(interceptor)
 	options := boot.OpenAPIOptions{Enabled: true, UI: []boot.OpenAPIUI{swaggerui.New(swaggerui.Options{}), redoc.New(redoc.Options{})}}
 	h := newTestHandlerFromAppWithOptions(t, app, boot.Options{HTTP: &boot.HTTPOptions{GlobalPrefix: "/api", OpenAPI: options}})
@@ -123,6 +124,7 @@ func TestOpenAPIUIUsesCustomDocumentAndEscapesTitle(t *testing.T) {
 func TestOpenAPIUIServesTheValidatedResourceSnapshot(t *testing.T) {
 	app := setupApp()
 	interceptor := &openAPIInterceptor{}
+	app.Constructor(func() *openAPIInterceptor { return interceptor })
 	app.Interceptor(interceptor)
 	calls := 0
 	resources := []boot.OpenAPIResource{{Path: "/custom-docs", ContentType: "text/plain", Body: "prepared documentation"}}

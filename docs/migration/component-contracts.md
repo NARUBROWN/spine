@@ -13,7 +13,7 @@ app.Constructor(
 
 The types above must define their own Constructor methods. Use `constructor.Custom` for configuration, external resources, interface-returning factories and components without an HTTP role. Existing constructor functions remain valid where supported.
 
-Controllers own `RegisterRoutes`. Services perform application work. Interceptors are created by DI, then selected separately for a route or global scope. To refer to a managed route interceptor, declare a typed nil pointer and pass it to `api.Interceptors`.
+Controllers own `RegisterRoutes`. Services perform application work. Every global and route interceptor (HTTP, WebSocket frame, and WebSocket upgrade, including `cors.CORSInterceptor` via `constructor.Custom`) must be registered in `app.Constructor(...)` so DI creates and resolves it, then selected separately for a route or global scope. Both `&LoggingInterceptor{}` and a typed nil pointer `(*LoggingInterceptor)(nil)` act as DI type markers when passed to global or route interceptor registration APIs.
 
 ```go
 var logging *LoggingInterceptor

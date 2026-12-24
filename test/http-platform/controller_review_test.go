@@ -34,6 +34,9 @@ func (*reviewController) RegisterRoutes(r *api.Registry) {
 
 type handlerNameInterceptor struct{}
 
+func (*handlerNameInterceptor) Constructor() *handlerNameInterceptor {
+	return &handlerNameInterceptor{}
+}
 func (*handlerNameInterceptor) PreHandle(ctx handlerspine.Ctx, meta core.HandlerMeta) error {
 	_ = meta.HandlerName()
 	ctx.ExecutionContext().Set("review", "modern")
@@ -52,6 +55,7 @@ func TestLegacyAndControllerRoutesCoexistWithGlobalHandlerNames(t *testing.T) {
 			app.Constructor(
 				constructor.Custom(func() api.Controller { panic("excluded factory must not execute") }),
 				constructor.Controller(&reviewController{}),
+				constructor.Interceptor(&handlerNameInterceptor{}),
 			)
 			app.Route("GET", "/legacy", (*reviewController).Legacy)
 			app.InterceptorFor(boot.InterceptorHTTP, &handlerNameInterceptor{})
@@ -115,7 +119,10 @@ func TestPublicInterceptorMetadataCannotChangeRouteBinding(t *testing.T) {
 	for _, platform := range []string{"echo", "nethttp"} {
 		t.Run(platform, func(t *testing.T) {
 			app := spine.New(spine.WithHTTPAdapter(platformFactory(platform, nativeHooks{})))
-			app.Constructor(func() *boundaryController { return &boundaryController{} })
+			app.Constructor(
+				func() *boundaryController { return &boundaryController{} },
+				func() *boundaryInterceptor { return &boundaryInterceptor{} },
+			)
 			prepared := prepare(t, app, boot.HTTPOptions{})
 			base, client := managedServer(t, prepared)
 			for _, id := range []string{"first", "second"} {

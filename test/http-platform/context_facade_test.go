@@ -173,8 +173,9 @@ func TestCommonContextSharesWithinExecutionAndIsolatesControllers(t *testing.T) 
 			app.Constructor(
 				func() *firstFacadeController { return &firstFacadeController{state: state, second: second} },
 				func() *secondFacadeController { return second },
+				func() *facadeObserver { return &facadeObserver{state: state} },
 			)
-			app.Interceptor(&facadeObserver{state: state})
+			app.Interceptor(&facadeObserver{})
 			prepared := prepare(t, app, boot.HTTPOptions{})
 			handler, err := spine.NetHTTPHandler(prepared)
 			if err != nil {

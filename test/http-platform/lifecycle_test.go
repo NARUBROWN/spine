@@ -173,7 +173,10 @@ func TestWebSocketExecutesTheHandlerAuthorizedAtUpgrade(t *testing.T) {
 	for _, engine := range []string{"echo", "nethttp"} {
 		t.Run(engine, func(t *testing.T) {
 			app := spine.New(spine.WithHTTPAdapter(platformFactory(engine, nativeHooks{})), gorillaPlatform.Option())
-			app.Constructor(func() *websocketController { return &websocketController{} })
+			app.Constructor(
+				func() *websocketController { return &websocketController{} },
+				func() websocketRouteAuthorization { return websocketRouteAuthorization{} },
+			)
 			app.WebSocketUpgradeInterceptor(websocketRouteAuthorization{})
 			if err := app.WebSocket().Register("/ws", (*websocketController).Message); err != nil {
 				t.Fatal(err)

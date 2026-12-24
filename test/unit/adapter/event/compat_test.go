@@ -20,6 +20,7 @@ func TestCompatibilityPreservesContractIdentity(t *testing.T) {
 		legacy.ErrInvalidAdapter != canonical.ErrInvalidAdapter ||
 		legacy.ErrInvalidState != canonical.ErrInvalidState ||
 		legacy.ErrReaderInvalidated != canonical.ErrReaderInvalidated ||
+		legacy.ErrMessageRejected != canonical.ErrMessageRejected ||
 		legacy.ErrUnsupportedCapability != canonical.ErrUnsupportedCapability {
 		t.Fatal("계약 이동 전후의 타입과 오류가 같아야 합니다")
 	}

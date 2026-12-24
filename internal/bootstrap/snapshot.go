@@ -39,6 +39,9 @@ func snapshotConfig(config Config) Config {
 		config.HTTP.WebSocket.TrustedProxyCIDRs = slices.Clone(config.HTTP.WebSocket.TrustedProxyCIDRs)
 	}
 	config.EventAdapters = slices.Clone(config.EventAdapters)
+	for i := range config.EventAdapters {
+		config.EventAdapters[i].Options.PublishDestinations = slices.Clone(config.EventAdapters[i].Options.PublishDestinations)
+	}
 	return config
 }
 

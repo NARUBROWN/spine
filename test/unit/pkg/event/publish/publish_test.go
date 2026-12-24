@@ -24,3 +24,28 @@ func TestMetadataOptionSnapshotsInputAndEachApplication(t *testing.T) {
 		t.Fatal("outbox options changed")
 	}
 }
+
+func TestWithAdaptersSnapshotsInputAndOverridesPrevious(t *testing.T) {
+	input := []string{"kafka", "rabbitmq"}
+	option := publish.WithAdapters(input...)
+	input[0] = "mutated"
+
+	var first, second publish.Options
+	option(&first)
+	first.Adapters[0] = "changed again"
+	option(&second)
+
+	if len(second.Adapters) != 2 || second.Adapters[0] != "kafka" || second.Adapters[1] != "rabbitmq" {
+		t.Fatalf("adapters slice was shared: %v", second.Adapters)
+	}
+
+	publish.WithAdapters("nats")(&second)
+	if len(second.Adapters) != 1 || second.Adapters[0] != "nats" {
+		t.Fatalf("later WithAdapters did not override earlier value: %v", second.Adapters)
+	}
+
+	publish.WithAdapters()(&second)
+	if len(second.Adapters) != 0 {
+		t.Fatalf("empty WithAdapters did not clear previous selection: %v", second.Adapters)
+	}
+}

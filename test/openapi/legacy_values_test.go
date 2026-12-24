@@ -79,7 +79,10 @@ func TestDeprecatedValuesWorkOverHTTPAndLeaveDynamicInputsUnresolved(t *testing.
 				opts = append(opts, spine.WithValidator(v))
 			}
 			app := spine.New(opts...)
-			app.Constructor(func() *legacyValuesController { return &legacyValuesController{} })
+			app.Constructor(
+				func() *legacyValuesController { return &legacyValuesController{} },
+				func() *legacyValuesInterceptor { return &legacyValuesInterceptor{} },
+			)
 			app.Interceptor(&legacyValuesInterceptor{})
 			app.Route("GET", "/legacy", (*legacyValuesController).Get)
 			prepared, err := app.Prepare(t.Context(), boot.Options{HTTP: &boot.HTTPOptions{OpenAPI: boot.OpenAPIOptions{Enabled: enabled}}})

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	eventadapter "github.com/NARUBROWN/spine/contract/event"
@@ -14,6 +17,7 @@ import (
 	"github.com/NARUBROWN/spine/internal/configuration"
 	"github.com/NARUBROWN/spine/internal/event/cleanup"
 	eventresolver "github.com/NARUBROWN/spine/internal/event/consumer/resolver"
+	"github.com/NARUBROWN/spine/internal/execution"
 	"github.com/NARUBROWN/spine/internal/invoker"
 )
 
@@ -30,6 +34,7 @@ type Runtime struct {
 	factory           runnerFactory
 	invoker           *invoker.Invoker
 	argumentResolvers []eventresolver.ArgumentResolver
+	failureHandler    configuration.ConsumerFailureHandler
 	lifecycleMu       sync.Mutex
 	prepared          map[string]Reader
 	cleanupMu         sync.Mutex
@@ -40,12 +45,15 @@ type Runtime struct {
 	started           bool
 	stopped           bool
 	stopOnce          sync.Once
+	stopCleanupOnce   sync.Once
+	stopDone          chan struct{}
 	doneOnce          sync.Once
 	cancel            context.CancelFunc
 	errChan           chan error
 	done              chan struct{}
 	waitRetry         func(context.Context, time.Duration) bool
 	jitterDelay       func(time.Duration, float64) time.Duration
+	logger            atomic.Pointer[slog.Logger]
 }
 
 const (
@@ -65,6 +73,10 @@ type TransportRetryPolicy struct {
 
 type retryPolicyProvider interface {
 	ConsumerRetryPolicy() TransportRetryPolicy
+}
+
+type failureHandlerProvider interface {
+	ConsumerFailureHandler() configuration.ConsumerFailureHandler
 }
 
 type startupValidator interface {
@@ -118,11 +130,67 @@ func NewRuntime(registry *Registry, factory runnerFactory, handlerInvoker *invok
 	}
 }
 
+func (r *Runtime) SetLogger(logger *slog.Logger) {
+	r.logger.Store(logger)
+}
+
+func (r *Runtime) log() *slog.Logger {
+	if logger := r.logger.Load(); logger != nil {
+		return logger
+	}
+	return slog.Default()
+}
+
 func (r *Runtime) retryPolicy() TransportRetryPolicy {
 	if provider, ok := r.factory.(retryPolicyProvider); ok {
 		return provider.ConsumerRetryPolicy()
 	}
 	return NewTransportRetryPolicy(0, 0, 0, 0, 0)
+}
+
+func (r *Runtime) SetFailureHandler(handler configuration.ConsumerFailureHandler) {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.failureHandler = handler
+}
+
+func (r *Runtime) consumerFailureHandler() configuration.ConsumerFailureHandler {
+	if r.failureHandler != nil {
+		return r.failureHandler
+	}
+	if provider, ok := r.factory.(failureHandlerProvider); ok {
+		return provider.ConsumerFailureHandler()
+	}
+	return nil
+}
+
+func (r *Runtime) decideFailureAction(
+	ctx context.Context,
+	handler configuration.ConsumerFailureHandler,
+	reg Registration,
+	msg *Message,
+	failure *messageFailure,
+	consecutiveFailures int,
+) (action configuration.ConsumerFailureAction) {
+	if handler == nil {
+		return configuration.ConsumerFailureNack
+	}
+	action = configuration.ConsumerFailureNack
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log().Error("consumer failure handler panicked", "component", "event_consumer", "topic", reg.Topic, "error", execution.PanicError(recovered))
+			action = configuration.ConsumerFailureNack
+		}
+	}()
+	return handler(ctx, configuration.ConsumerFailure{
+		Topic:               reg.Topic,
+		EventName:           msg.EventName,
+		Payload:             slices.Clone(msg.Payload),
+		Metadata:            maps.Clone(msg.Metadata),
+		Kind:                failure.kind,
+		Err:                 failure.err,
+		ConsecutiveFailures: consecutiveFailures,
+	})
 }
 
 // Errors는 런타임 내부에서 발생한 치명적 에러를 전달받기 위한 채널입니다.
@@ -145,10 +213,11 @@ func (r *Runtime) Start(ctx context.Context) {
 	}
 	ctx, r.cancel = context.WithCancel(ctx)
 	r.started = true
+	failureHandler := r.consumerFailureHandler()
 	registrations := r.registry.Registrations()
 	r.workers.Add(len(registrations))
 	for _, registration := range registrations {
-		log.Printf("[Event Consumer] Starting consumer for topic '%s'", registration.Topic)
+		r.log().Info("starting event consumer", "component", "event_consumer", "topic", registration.Topic)
 		initial := r.prepared[registration.Topic]
 		delete(r.prepared, registration.Topic)
 		go func(reg Registration, initial Reader) {
@@ -166,6 +235,8 @@ func (r *Runtime) Start(ctx context.Context) {
 			}
 
 			retryPolicy := r.retryPolicy()
+			nackDelay := retryPolicy.InitialDelay
+			consecutiveFailures := 0
 			if reader == nil {
 				var ok bool
 				reader, ok = r.acquireReader(ctx, reg, retryPolicy, nil, true, "initialization")
@@ -185,7 +256,7 @@ func (r *Runtime) Start(ctx context.Context) {
 						if ctx.Err() != nil {
 							return
 						}
-						log.Printf("[Event Consumer] Transport read failed (topic=%s): %v", reg.Topic, err)
+						r.log().Warn("consumer transport read failed", "component", "event_consumer", "topic", reg.Topic, "error", err)
 						_ = r.closeReader(reader)
 						reader = nil
 						reader, ok = r.acquireReader(ctx, reg, retryPolicy, err, false, "reconnect")
@@ -195,21 +266,29 @@ func (r *Runtime) Start(ctx context.Context) {
 						continue
 					}
 
-					executionErr := r.executeMessage(ctx, reg, msg)
-					if err := executionErr; err != nil {
-						log.Printf(
-							"[Event Consumer] Handler execution failed (%s): %v",
-							reg.Topic,
-							err,
-						)
+					if failure := r.executeMessage(ctx, reg, msg); failure != nil {
+						consecutiveFailures++
+						r.log().Error("consumer handler execution failed", "component", "event_consumer", "topic", reg.Topic, "kind", failure.kind, "error", failure.err)
+						action := r.decideFailureAction(ctx, failureHandler, reg, msg, failure, consecutiveFailures)
+						if action == configuration.ConsumerFailureAck {
+							if ackErr := msg.Ack(); ackErr != nil {
+								r.log().Error("consumer ACK failed after failure handler decision", "component", "event_consumer", "topic", reg.Topic, "error", ackErr)
+								_ = r.closeReader(reader)
+								reader = nil
+								reader, ok = r.acquireReader(ctx, reg, retryPolicy, ackErr, false, "reconnect")
+								if !ok {
+									return
+								}
+								continue
+							}
+							consecutiveFailures = 0
+							nackDelay = retryPolicy.InitialDelay
+							continue
+						}
 						// 핸들러 실패 시 NACK
 						if nackErr := msg.Nack(); nackErr != nil {
 							if !errors.Is(nackErr, ErrReaderInvalidated) {
-								log.Printf(
-									"[Event Consumer] NACK failed (%s): %v",
-									reg.Topic,
-									nackErr,
-								)
+								r.log().Error("consumer NACK failed", "component", "event_consumer", "topic", reg.Topic, "error", nackErr)
 							}
 							_ = r.closeReader(reader)
 							reader = nil
@@ -221,17 +300,20 @@ func (r *Runtime) Start(ctx context.Context) {
 							if !ok {
 								return
 							}
+							continue
+						}
+						if consecutiveFailures > 1 {
+							if !r.waitRetry(ctx, r.jitterDelay(nackDelay, retryPolicy.Jitter)) {
+								return
+							}
+							nackDelay = nextRetryDelay(nackDelay, retryPolicy)
 						}
 						continue
 					}
 
 					// 핸들러 성공 시 ACK
 					if ackErr := msg.Ack(); ackErr != nil {
-						log.Printf(
-							"[Event Consumer] ACK failed (%s): %v",
-							reg.Topic,
-							ackErr,
-						)
+						r.log().Error("consumer ACK failed", "component", "event_consumer", "topic", reg.Topic, "error", ackErr)
 						_ = r.closeReader(reader)
 						reader = nil
 						// ACK 실패도 같은 offset을 다시 읽게 되므로 즉시 재가입하지 않고
@@ -240,7 +322,10 @@ func (r *Runtime) Start(ctx context.Context) {
 						if !ok {
 							return
 						}
+						continue
 					}
+					consecutiveFailures = 0
+					nackDelay = retryPolicy.InitialDelay
 				}
 			}
 		}(registration, initial)
@@ -276,7 +361,7 @@ func (r *Runtime) acquireReader(
 			return nil, false
 		}
 		lastErr = err
-		log.Printf("[Event Consumer] Transport %s failed (topic=%s): %v", stage, reg.Topic, err)
+		r.log().Warn("consumer transport acquisition failed", "component", "event_consumer", "stage", stage, "topic", reg.Topic, "error", err)
 	}
 
 	delay := policy.InitialDelay
@@ -301,7 +386,7 @@ func (r *Runtime) acquireReader(
 			return nil, false
 		}
 		lastErr = err
-		log.Printf("[Event Consumer] Transport %s failed (topic=%s attempt=%d): %v", stage, reg.Topic, attempts, err)
+		r.log().Warn("consumer transport retry failed", "component", "event_consumer", "stage", stage, "topic", reg.Topic, "attempt", attempts, "error", err)
 	}
 }
 
@@ -326,7 +411,7 @@ func (r *Runtime) forwardError(err error) {
 	select {
 	case r.errChan <- err:
 	default:
-		log.Printf("%v (could not forward because the error channel is full)", err)
+		r.log().Error("consumer error could not be forwarded because the error channel is full", "component", "event_consumer", "error", err)
 	}
 }
 
@@ -440,21 +525,48 @@ func (r *Runtime) buildValidationReader(ctx context.Context, reg Registration) (
 }
 
 func (r *Runtime) Stop() error {
+	return r.StopContext(context.Background())
+}
+
+func (r *Runtime) StopContext(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("consumer stop context is nil")
+	}
 	r.initiateStop()
-	r.workers.Wait()
-	r.cleanupOnce.Do(func() {
-		r.lifecycleMu.Lock()
-		prepared := r.prepared
-		r.prepared = nil
-		r.lifecycleMu.Unlock()
-		for _, reader := range prepared {
-			_ = r.closeReader(reader)
-		}
-		r.cleanupMu.Lock()
-		r.cleanupErr = r.cleanupHistory.Take()
-		r.cleanupMu.Unlock()
-		r.finish()
+	r.stopCleanupOnce.Do(func() {
+		r.stopDone = make(chan struct{})
+		go func() {
+			defer close(r.stopDone)
+			r.workers.Wait()
+			r.cleanupOnce.Do(func() {
+				r.lifecycleMu.Lock()
+				prepared := r.prepared
+				r.prepared = nil
+				r.lifecycleMu.Unlock()
+				for _, reader := range prepared {
+					_ = r.closeReader(reader)
+				}
+				r.cleanupMu.Lock()
+				r.cleanupErr = r.cleanupHistory.Take()
+				r.cleanupMu.Unlock()
+				r.finish()
+			})
+		}()
 	})
+	select {
+	case <-r.stopDone:
+		return r.stopResult()
+	default:
+	}
+	select {
+	case <-r.stopDone:
+		return r.stopResult()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runtime) stopResult() error {
 	r.cleanupMu.Lock()
 	defer r.cleanupMu.Unlock()
 	return r.cleanupErr
@@ -477,7 +589,7 @@ func (r *Runtime) closeReader(reader Reader) (err error) {
 			r.cleanupMu.Lock()
 			r.cleanupHistory.Add(err)
 			r.cleanupMu.Unlock()
-			log.Printf("[Event Consumer] Reader cleanup failed: %v", err)
+			r.log().Error("consumer reader cleanup failed", "component", "event_consumer", "error", err)
 		}
 	}()
 	return reader.Close()
@@ -501,6 +613,6 @@ func (r *Runtime) finish() {
 		r.stopped = true
 		r.lifecycleMu.Unlock()
 		close(r.done)
-		log.Printf("[Event Consumer] All consumers stopped")
+		r.log().Info("all event consumers stopped", "component", "event_consumer")
 	})
 }

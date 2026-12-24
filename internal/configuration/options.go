@@ -42,6 +42,9 @@ type Options struct {
 	// 정상 종료 시 최대 대기 시간
 	ShutdownTimeout time.Duration
 
+	// 시작 배너 출력 비활성화 여부 (기본: false = 출력)
+	DisableBanner bool
+
 	/*
 		HTTP 런타임 전용 설정입니다.
 		nil인 경우 HTTP 서버는 실행되지 않습니다.

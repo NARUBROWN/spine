@@ -3,7 +3,9 @@ package spine
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -88,6 +90,8 @@ type app struct {
 	eventAdapters                []bootstrap.EventAdapterBinding
 	validator                    validation.Validator
 	validatorConfigured          bool
+	logger                       *slog.Logger
+	loggerConfigured             bool
 	shutdownHooks                []any
 }
 
@@ -144,12 +148,37 @@ func WithEventConsumerErrorHistory(policy boot.CleanupErrorHistoryOptions) Event
 	return func(options *boot.EventOptions) { options.ConsumerErrorHistory = policy }
 }
 
+// WithEventConsumerFailureHandler는 메시지 디코드, 검증, 실행, 패닉 실패 시 ACK/NACK 결정을 제어하는 핸들러를 설정합니다.
+func WithEventConsumerFailureHandler(handler boot.ConsumerFailureHandler) EventAdapterOption {
+	return func(options *boot.EventOptions) { options.ConsumerFailureHandler = handler }
+}
+
+// WithEventPublishDestinations는 이 어댑터로 라우팅할 논리 이벤트 목적지 목록을 설정합니다.
+// 비어 있지 않은 목록을 지정하면 해당 목적지로 발행되는 이벤트만 이 어댑터로 전달됩니다.
+// 여러 어댑터를 함께 사용할 때 목적지를 지정하지 않은 발행 어댑터는 와일드카드로 동작하므로,
+// 브로커별로 목적지를 분리하려면 각 발행 어댑터에 목적지를 지정하거나 publish.WithAdapters를 사용하세요.
+func WithEventPublishDestinations(destinations ...string) EventAdapterOption {
+	snapshot := slices.Clone(destinations)
+	return func(options *boot.EventOptions) {
+		options.PublishDestinations = slices.Clone(snapshot)
+	}
+}
+
 // WithValidator는 모든 기본 DTO 리졸버가 사용할 검증기를 등록합니다.
 // 생략하면 검증하지 않으며, 명시적으로 등록한 nil은 앱 사전 검사에서 거부합니다.
 func WithValidator(validator validation.Validator) Option {
 	return Option{apply: func(a *app) {
 		a.validator = validator
 		a.validatorConfigured = true
+	}}
+}
+
+// WithLogger는 프레임워크 전반에서 사용할 구조화 로거를 등록합니다.
+// 생략하면 slog.Default()를 사용하며, 명시적으로 등록한 nil은 앱 사전 검사에서 거부합니다.
+func WithLogger(logger *slog.Logger) Option {
+	return Option{apply: func(a *app) {
+		a.logger = logger
+		a.loggerConfigured = true
 	}}
 }
 
@@ -253,6 +282,7 @@ func (a *app) bootstrapConfig(opts boot.Options) bootstrap.Config {
 		ShutdownHooks:                a.shutdownHooks,
 		EnableGracefulShutdown:       opts.EnableGracefulShutdown,
 		ShutdownTimeout:              opts.ShutdownTimeout,
+		DisableBanner:                opts.DisableBanner,
 		EventAdapters:                a.eventAdapters,
 		ConsumerRegistry:             a.consumerRegistry,
 		WebSocketRegistry:            a.websocketRegistry,
@@ -261,6 +291,8 @@ func (a *app) bootstrapConfig(opts boot.Options) bootstrap.Config {
 		WebSocketAdapterFactory:      a.websocketAdapterFactory,
 		Validator:                    a.validator,
 		ValidatorConfigured:          a.validatorConfigured,
+		Logger:                       a.logger,
+		LoggerConfigured:             a.loggerConfigured,
 	}
 }
 

@@ -111,7 +111,7 @@ func runPublication(command, root, path string, p policy, data []byte) error {
 		}
 		version = parsed[1]
 	}
-	if err := checkModule(root, p, channel); err != nil {
+	if err := checkSourceModule(root, p, channel); err != nil {
 		return err
 	}
 	if p.Kind == "core" && version != p.Channels[channel].Core {
