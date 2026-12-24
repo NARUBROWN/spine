@@ -571,7 +571,7 @@ func waitConsumerError(errors <-chan error, done <-chan struct{}) error {
 }
 
 const (
-	spineVersion = "v0.7.7"
+	spineVersion = "v0.8.0"
 	spineBanner  = `
 ________       _____             
 __  ___/__________(_)___________ 
