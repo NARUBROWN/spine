@@ -8,11 +8,15 @@ import (
 )
 
 func promotion(repo releaseRepository, repository, source, upstream, branch, upstreamBranch, version string) (document, error) {
-	var commit struct{ Parents []struct{ SHA string } }
+	var commit struct {
+		Parents []struct{ SHA string }
+		Tree    struct{ SHA string }
+	}
 	if err := fetch(repo, "git/commits/"+source, &commit); err != nil {
 		return nil, err
 	}
-	if err := fetch(repo, "git/commits/"+upstream, nil); err != nil {
+	upstreamTree, err := sourceproof.Tree(repo, upstream)
+	if err != nil {
 		return nil, err
 	}
 	if len(commit.Parents) != 2 {
@@ -65,6 +69,9 @@ func promotion(repo releaseRepository, repository, source, upstream, branch, ups
 	for _, pr := range pulls {
 		if pr.MergedAt != "" && pr.MergeSHA == source && pr.Base.Ref == branch &&
 			(pr.Head.Ref == upstreamBranch || pr.Head.Ref == candidate) && pr.Head.Repo.FullName == repository {
+			if pr.Head.Ref == upstreamBranch && (head != upstream || commit.Tree.SHA != upstreamTree) {
+				return nil, errors.New("Direct promotion requires the verified candidate as second parent and an identical source tree")
+			}
 			return document{"number": pr.Number, "head": upstreamBranch, "base": branch, "merge_sha": source, "head_sha": head, "promotion_branch": pr.Head.Ref}, nil
 		}
 	}

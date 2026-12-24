@@ -314,7 +314,7 @@ func run(args []string) error {
 			return errors.New("--channel must be preview, rc or stable")
 		}
 		if args[0] == "check-module" {
-			return checkModule(canonical, p, *channel)
+			return checkSourceModule(canonical, p, *channel)
 		}
 		if *tidy && !*apply {
 			return errors.New("--tidy requires --apply")
@@ -371,6 +371,11 @@ func run(args []string) error {
 		target, err := filepath.Abs(*output)
 		if err != nil {
 			return err
+		}
+		if *apply {
+			if err := applyWorkspaceChannel(canonical, p, channelFor(*ref)); err != nil {
+				return err
+			}
 		}
 		return prepare(canonical, target, p, *published)
 	case "refs":

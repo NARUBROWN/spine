@@ -13,11 +13,13 @@ import (
 	"github.com/NARUBROWN/spine/core"
 	"github.com/NARUBROWN/spine/interceptor/cors"
 	"github.com/NARUBROWN/spine/pkg/boot"
+	"github.com/NARUBROWN/spine/pkg/constructor"
 	contextapi "github.com/NARUBROWN/spine/pkg/spine"
 )
 
 type auditInterceptor struct{}
 
+func (*auditInterceptor) Constructor() *auditInterceptor                   { return &auditInterceptor{} }
 func (*auditInterceptor) PreHandle(contextapi.Ctx, core.HandlerMeta) error { return nil }
 func (*auditInterceptor) PostHandle(contextapi.Ctx, core.HandlerMeta)      {}
 func (*auditInterceptor) BeforeResponse(contextapi.Ctx, core.HandlerMeta, error) error {
@@ -57,8 +59,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	app.InterceptorFor(boot.InterceptorHTTP, &auditInterceptor{})
-
 	corsInterceptor, err := cors.NewValidated(cors.Config{
 		AllowOrigins:     []string{"https://app.example.com"},
 		AllowMethods:     []string{"GET", "POST"},
@@ -68,7 +68,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	app.InterceptorFor(boot.InterceptorHTTP, corsInterceptor)
+	app.Constructor(
+		constructor.Interceptor(&auditInterceptor{}),
+		constructor.Custom(func() *cors.CORSInterceptor { return corsInterceptor }),
+	)
+	app.InterceptorFor(boot.InterceptorHTTP, &auditInterceptor{}, corsInterceptor)
 
 	if err := app.Validate(options); err != nil {
 		log.Fatal(err)

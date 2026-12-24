@@ -60,16 +60,19 @@ now returns ErrConnectionNotFound instead of reporting success.
 
 ## Register WebSocket interceptors
 
-Implement `core.WebSocketInterceptor` for frame hooks. Pass the instance to
-`api.WebSocketInterceptors(auth)` on a WebSocket route or group, or register it globally
-with `app.WebSocketInterceptor(auth)`. The hook methods are `PreMessage`,
+Implement `core.WebSocketInterceptor` for frame hooks and register the type in
+`app.Constructor(...)` with `constructor.Interceptor(...)` (or `constructor.Custom(...)`).
+Pass a type marker (`&Auth{}` or `(*Auth)(nil)`) to
+`api.WebSocketInterceptors((*Auth)(nil))` on a WebSocket route or group, or register it globally
+with `app.WebSocketInterceptor(&Auth{})`. The hook methods are `PreMessage`,
 `PostMessage`, `BeforeMessageCompletion` and `AfterMessageCompletion`.
 
 ```go
+var auth *Auth
 r.WS("/ws", func(ctx spine.WebSocketCtx, msg input.Message[ChatMessage]) error {
     principal, _ := ctx.Get("principal")
     return c.service.Handle(ctx, principal, msg.Value)
-}, api.WebSocketInterceptors(c.auth))
+}, api.WebSocketInterceptors(auth))
 ```
 
 The runtime gives the hooks and the handler the same `spine.WebSocketCtx` for
@@ -97,9 +100,9 @@ can send with a background owner's context while the target connection is active
 ## Register upgrade interceptors
 
 Implement `core.WebSocketUpgradeInterceptor` to inspect a connection request
-before the HTTP upgrade. Register it on a route or group with
-`api.WebSocketUpgradeInterceptors(auth)`, or register it globally with
-`app.WebSocketUpgradeInterceptor(auth)`.
+before the HTTP upgrade and register it in `app.Constructor(...)`. Apply it on a route or group with
+`api.WebSocketUpgradeInterceptors((*Auth)(nil))`, or register it globally with
+`app.WebSocketUpgradeInterceptor(&Auth{})`.
 
 ```go
 func (*Auth) BeforeUpgrade(ctx context.Context, request ws.Handshake, meta core.HandlerMeta) error {
@@ -107,8 +110,8 @@ func (*Auth) BeforeUpgrade(ctx context.Context, request ws.Handshake, meta core.
 }
 
 r.WS("/ws", c.onMessage,
-    api.WebSocketUpgradeInterceptors(c.auth),
-    api.WebSocketInterceptors(c.messageRateLimit),
+    api.WebSocketUpgradeInterceptors((*Auth)(nil)),
+    api.WebSocketInterceptors((*MessageRateLimit)(nil)),
 )
 ```
 

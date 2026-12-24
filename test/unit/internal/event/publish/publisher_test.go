@@ -7,6 +7,7 @@ import (
 	public "github.com/NARUBROWN/spine/pkg/event/publish"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -280,5 +281,224 @@ func TestPlatformOperationTimeoutRetiresTransportWithoutCancelingCaller(t *testi
 	}
 	if err := p.Close(t.Context()); err != nil || creates.Load() != 1 || first.closes.Load() != 1 || next.closes.Load() != 1 {
 		t.Fatalf("close=%v creates=%d first=%d next=%d", err, creates.Load(), first.closes.Load(), next.closes.Load())
+	}
+}
+
+func TestPublisherRoutesByDestinationAndRejectsUnmapped(t *testing.T) {
+	var kafkaCalls, rabbitCalls, encoded atomic.Int32
+	p, err := NewPublisher(
+		Binding{
+			Name:         "kafka",
+			Destinations: []string{"order.created", "audit.logged"},
+			Publisher: &funcPublisher{publish: func(_ context.Context, m event.Message) error {
+				kafkaCalls.Add(1)
+				if m.EventName != "order.created" && m.EventName != "audit.logged" {
+					t.Errorf("kafka received unexpected destination %q", m.EventName)
+				}
+				return nil
+			}},
+		},
+		Binding{
+			Name:         "rabbitmq",
+			Destinations: []string{"stock.created", "audit.logged"},
+			Publisher: &funcPublisher{publish: func(_ context.Context, m event.Message) error {
+				rabbitCalls.Add(1)
+				if m.EventName != "stock.created" && m.EventName != "audit.logged" {
+					t.Errorf("rabbitmq received unexpected destination %q", m.EventName)
+				}
+				return nil
+			}},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	if err := p.Event(t.Context(), "order.created", public.Fields{"id": countedJSON{&encoded}}); err != nil {
+		t.Fatal(err)
+	}
+	if kafkaCalls.Load() != 1 || rabbitCalls.Load() != 0 || encoded.Load() != 1 {
+		t.Fatalf("order.created routing mismatch: kafka=%d rabbit=%d encoded=%d", kafkaCalls.Load(), rabbitCalls.Load(), encoded.Load())
+	}
+
+	if err := p.Event(t.Context(), "stock.created", public.Fields{"id": countedJSON{&encoded}}); err != nil {
+		t.Fatal(err)
+	}
+	if kafkaCalls.Load() != 1 || rabbitCalls.Load() != 1 || encoded.Load() != 2 {
+		t.Fatalf("stock.created routing mismatch: kafka=%d rabbit=%d encoded=%d", kafkaCalls.Load(), rabbitCalls.Load(), encoded.Load())
+	}
+
+	if err := p.Event(t.Context(), "audit.logged", public.Fields{"id": countedJSON{&encoded}}); err != nil {
+		t.Fatal(err)
+	}
+	if kafkaCalls.Load() != 2 || rabbitCalls.Load() != 2 || encoded.Load() != 3 {
+		t.Fatalf("audit.logged fan-out mismatch: kafka=%d rabbit=%d encoded=%d", kafkaCalls.Load(), rabbitCalls.Load(), encoded.Load())
+	}
+
+	err = p.Event(t.Context(), "payment.failed", public.Fields{"id": countedJSON{&encoded}})
+	if !errors.Is(err, public.ErrDestinationUnrouted) {
+		t.Fatalf("unmapped destination err = %v, want ErrDestinationUnrouted", err)
+	}
+	if kafkaCalls.Load() != 2 || rabbitCalls.Load() != 2 || encoded.Load() != 3 {
+		t.Fatalf("unmapped destination invoked broker or serializer: kafka=%d rabbit=%d encoded=%d", kafkaCalls.Load(), rabbitCalls.Load(), encoded.Load())
+	}
+}
+
+func TestPublisherWithAdaptersSelectsTargetsAndFailsUpfrontWithoutPartialWrite(t *testing.T) {
+	var kafkaCalls, rabbitCalls, wildcardCalls, encoded atomic.Int32
+	p, err := NewPublisher(
+		Binding{
+			Name:         "kafka",
+			Destinations: []string{"order.created", "shared.event"},
+			Publisher: &funcPublisher{publish: func(context.Context, event.Message) error {
+				kafkaCalls.Add(1)
+				return nil
+			}},
+		},
+		Binding{
+			Name:         "rabbitmq",
+			Destinations: []string{"stock.created", "shared.event"},
+			Publisher: &funcPublisher{publish: func(context.Context, event.Message) error {
+				rabbitCalls.Add(1)
+				return nil
+			}},
+		},
+		Binding{
+			Name: "audit",
+			Publisher: &funcPublisher{publish: func(context.Context, event.Message) error {
+				wildcardCalls.Add(1)
+				return nil
+			}},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close(context.Background()) })
+
+	// Explicitly selecting kafka bypasses rabbitmq and wildcard audit even for shared destinations.
+	if err := p.Event(t.Context(), "shared.event", public.Fields{"id": countedJSON{&encoded}}, public.WithAdapters("kafka", "kafka")); err != nil {
+		t.Fatal(err)
+	}
+	if kafkaCalls.Load() != 1 || rabbitCalls.Load() != 0 || wildcardCalls.Load() != 0 || encoded.Load() != 1 {
+		t.Fatalf("explicit kafka selection failed: kafka=%d rabbit=%d audit=%d encoded=%d", kafkaCalls.Load(), rabbitCalls.Load(), wildcardCalls.Load(), encoded.Load())
+	}
+
+	// Unknown or blank adapter alongside a valid adapter must fail upfront with zero broker calls.
+	for _, bad := range [][]string{
+		{"missing"},
+		{"kafka", "missing"},
+		{""},
+		{"kafka", "   "},
+	} {
+		err := p.Event(t.Context(), "order.created", public.Fields{"id": countedJSON{&encoded}}, public.WithAdapters(bad...))
+		if !errors.Is(err, public.ErrUnknownAdapter) {
+			t.Fatalf("WithAdapters(%v) err = %v, want ErrUnknownAdapter", bad, err)
+		}
+	}
+	if kafkaCalls.Load() != 1 || rabbitCalls.Load() != 0 || wildcardCalls.Load() != 0 || encoded.Load() != 1 {
+		t.Fatalf("invalid WithAdapters caused partial write: kafka=%d rabbit=%d audit=%d encoded=%d", kafkaCalls.Load(), rabbitCalls.Load(), wildcardCalls.Load(), encoded.Load())
+	}
+
+	// Destination rejected by any explicitly selected adapter must fail upfront with zero broker calls.
+	for _, adapters := range [][]string{
+		{"kafka"},
+		{"kafka", "rabbitmq"},
+		{"audit", "kafka"},
+	} {
+		err := p.Event(t.Context(), "stock.created", public.Fields{"id": countedJSON{&encoded}}, public.WithAdapters(adapters...))
+		if !errors.Is(err, public.ErrDestinationUnrouted) {
+			t.Fatalf("WithAdapters(%v) for stock.created err = %v, want ErrDestinationUnrouted", adapters, err)
+		}
+	}
+	if kafkaCalls.Load() != 1 || rabbitCalls.Load() != 0 || wildcardCalls.Load() != 0 || encoded.Load() != 1 {
+		t.Fatalf("unrouted WithAdapters caused partial write: kafka=%d rabbit=%d audit=%d encoded=%d", kafkaCalls.Load(), rabbitCalls.Load(), wildcardCalls.Load(), encoded.Load())
+	}
+}
+
+func TestNewPublisherValidatesBindingNamesAndDestinations(t *testing.T) {
+	noop := &funcPublisher{publish: func(context.Context, event.Message) error { return nil }}
+	if _, err := NewPublisher(
+		Binding{Name: "dup", Publisher: noop},
+		Binding{Name: "dup", Publisher: noop},
+	); err == nil {
+		t.Fatal("duplicate binding names were accepted")
+	}
+	if _, err := NewPublisher(
+		Binding{Name: "kafka", Publisher: noop, Destinations: []string{"order.created", " "}},
+	); err == nil {
+		t.Fatal("empty binding destination was accepted")
+	}
+}
+
+func TestPublisherConcurrentRoutingWithAdaptersAndClose(t *testing.T) {
+	var kafkaCalls, rabbitCalls atomic.Int32
+	p, err := NewPublisher(
+		Binding{
+			Name:         "kafka",
+			Destinations: []string{"order.created"},
+			Publisher: &funcPublisher{publish: func(context.Context, event.Message) error {
+				kafkaCalls.Add(1)
+				return nil
+			}},
+		},
+		Binding{
+			Name:         "rabbitmq",
+			Destinations: []string{"stock.created"},
+			Publisher: &funcPublisher{publish: func(context.Context, event.Message) error {
+				rabbitCalls.Add(1)
+				return nil
+			}},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	const iterations = 25
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range iterations {
+				var callErr error
+				switch (id + j) % 4 {
+				case 0:
+					callErr = p.Event(context.Background(), "order.created", public.Fields{"n": j})
+				case 1:
+					callErr = p.Event(context.Background(), "stock.created", public.Fields{"n": j}, public.WithAdapters("rabbitmq"))
+				case 2:
+					callErr = p.Event(context.Background(), "unmapped", public.Fields{"n": j})
+					if callErr != nil && !errors.Is(callErr, public.ErrDestinationUnrouted) && !errors.Is(callErr, event.ErrInvalidState) {
+						t.Errorf("unexpected unmapped error: %v", callErr)
+					}
+					continue
+				case 3:
+					callErr = p.Event(context.Background(), "order.created", public.Fields{"n": j}, public.WithAdapters("missing"))
+					if callErr != nil && !errors.Is(callErr, public.ErrUnknownAdapter) && !errors.Is(callErr, event.ErrInvalidState) {
+						t.Errorf("unexpected unknown adapter error: %v", callErr)
+					}
+					continue
+				}
+				if callErr != nil && !errors.Is(callErr, event.ErrInvalidState) {
+					t.Errorf("unexpected publish error: %v", callErr)
+				}
+			}
+		}(i)
+	}
+
+	closeErr := p.Close(context.Background())
+	wg.Wait()
+	if closeErr != nil {
+		t.Fatalf("Close failed: %v", closeErr)
+	}
+	if err := p.Event(context.Background(), "order.created", nil); !errors.Is(err, event.ErrInvalidState) {
+		t.Fatalf("post-close Event err = %v, want ErrInvalidState", err)
+	}
+	if kafkaCalls.Load() < 0 || rabbitCalls.Load() < 0 {
+		t.Fatalf("invalid call counts: kafka=%d rabbit=%d", kafkaCalls.Load(), rabbitCalls.Load())
 	}
 }

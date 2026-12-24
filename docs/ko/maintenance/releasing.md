@@ -66,19 +66,14 @@ go run ./scripts/release/branches --bootstrap
 
 Preview 전체 조합 완료 후 72시간이 지나야 RC를 발행할 수 있습니다. RC 전체 조합 완료 후 24시간, 기존 정식 발행 후 168시간이 지나야 다음 정식을 발행할 수 있습니다. 긴급 관찰 기간 단축은 20자 이상의 사유를 기록하며 CI, 공개 검증과 정식 승인을 생략하지 않습니다.
 
-채널별 의존 버전 변경은 전용 승격 브랜치에서 준비합니다. RC 예시는 다음과 같습니다.
+첫 Preview를 준비할 때 정책에 세 채널의 코어 버전과 동일한 일곱 플랫폼 태그를 지정합니다. 예제와 테스트 모듈은 `go run ./scripts/release/workspace pin --channel stable --apply`로 정식 목표 버전을 한 번만 고정해 버전 준비 변경에 포함합니다. 정식 태그가 나오기 전에는 해당 버전으로 `tidy`를 실행하지 않습니다.
 
-```sh
-git switch -c promote/rc/v0.7.5-rc.1 v0.7.5-preview.1
-go run ./scripts/release/workspace pin --channel rc
-go run ./scripts/release/workspace pin --channel rc --apply
-```
+1. Preview 전체 조합 검증과 관찰을 마치면 `preview → rc` PR을 merge commit으로 병합합니다. **Publish Rc** 실행 후 RC 태그로 **Complete Core Release Combination**을 실행합니다.
+2. RC 전체 조합 검증과 관찰을 마치면 `rc → main` PR을 merge commit으로 병합합니다. **Publish Stable**에 검증된 RC 태그를 입력합니다. 정식 태그가 생성되면 **Complete Core Release Combination**을 실행합니다.
 
-이 브랜치의 PR 대상은 rc입니다. 아직 발행되지 않은 코어 RC 태그를 조회하지 않도록 이 단계에서 `--tidy`를 사용하지 않습니다. 코어 RC 후보 태그를 발행한 후 정책에 고정한 기존 플랫폼 태그로 전체 조합을 다시 검증합니다. 플랫폼이 변경되지 않았다면 별도 플랫폼 승격 PR이나 태그는 필요하지 않습니다.
+두 승격 모두 별도 승격 브랜치나 버전 변경 커밋이 필요 없습니다. 병합 결과의 파일은 검증된 후보와 동일해야 하며 두 번째 부모는 해당 후보 커밋이어야 합니다. Branch Flow는 대상 브랜치의 규칙을 읽고 잘못된 방향의 PR은 필수 검사에서 차단합니다.
 
-정식은 코어 `promote/stable/v0.7.5` 브랜치에서 stable 핀을 준비하고 main을 대상으로 PR을 만듭니다. 플랫폼은 선택한 기존 태그를 재사용하거나 독립적으로 발행합니다. 일반 작업 PR은 preview만 대상으로 합니다. 승격 PR은 merge commit으로 병합합니다.
-
-발행 코드는 이전 후보가 승격 PR의 조상인지, 병합된 PR의 방향과 두 번째 부모가 맞는지 확인합니다. 소스 fingerprint는 공식 모듈 require의 같은 기본 버전 내 채널 태그, 해당 go.sum 항목과 CI 출처만 정규화합니다. 코드, 일반 의존성, replace, 기본 의존 버전과 관찰 정책의 변경은 새 Preview가 필요합니다. 실제 채널 핀과 공개 모듈 조합은 매 단계 다시 검증합니다.
+CI는 저장소의 정식 목표 버전을 먼저 검사하고 임시 체크아웃에만 대상 채널의 의존성을 적용합니다. 공개 설치 검증은 별도 소비자에서 실제 선택된 버전을 확인합니다.
 
 RC 발행 입력은 새 RC 버전과 완료된 Preview 태그입니다. 정식 발행 입력은 완료된 RC 태그이며 정식 버전은 자동 결정합니다. 코어 후보 발행과 전체 조합 완료의 정식 환경 승인 요청은 각각 사용자가 직접 처리합니다.
 

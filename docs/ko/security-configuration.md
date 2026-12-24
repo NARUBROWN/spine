@@ -51,6 +51,7 @@ policy, err := cors.NewValidated(cors.Config{
 if err != nil {
     return err
 }
+app.Constructor(constructor.Custom(func() *cors.CORSInterceptor { return policy }))
 app.InterceptorFor(boot.InterceptorHTTP, policy)
 ```
 

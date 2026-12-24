@@ -11,7 +11,27 @@ type ConsumerRetryOptions = configuration.ConsumerRetryOptions
 // CleanupErrorHistoryOptions는 자원 정리 실패 기록의 보관 한도입니다.
 type CleanupErrorHistoryOptions = configuration.CleanupErrorHistoryOptions
 
+// ConsumerFailureKind classifies why processing a delivered consumer message failed.
+type ConsumerFailureKind = configuration.ConsumerFailureKind
+
+// ConsumerFailureAction controls how the consumer runtime settles a failed delivery.
+type ConsumerFailureAction = configuration.ConsumerFailureAction
+
+// ConsumerFailure describes a failed consumer message delivery.
+type ConsumerFailure = configuration.ConsumerFailure
+
+// ConsumerFailureHandler decides whether a failed consumer delivery is Nacked or Acked.
+type ConsumerFailureHandler = configuration.ConsumerFailureHandler
+
 const (
 	DefaultCleanupErrorHistoryMaxEntries = configuration.DefaultCleanupErrorHistoryMaxEntries
 	DefaultCleanupErrorHistoryMaxAge     = configuration.DefaultCleanupErrorHistoryMaxAge
+
+	ConsumerFailureDecode     = configuration.ConsumerFailureDecode
+	ConsumerFailureValidation = configuration.ConsumerFailureValidation
+	ConsumerFailureExecution  = configuration.ConsumerFailureExecution
+	ConsumerFailurePanic      = configuration.ConsumerFailurePanic
+
+	ConsumerFailureNack = configuration.ConsumerFailureNack
+	ConsumerFailureAck  = configuration.ConsumerFailureAck
 )

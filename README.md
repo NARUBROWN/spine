@@ -10,9 +10,9 @@ It does not hide how a request is resolved and executed.
 
 ## Current channel
 
-**Preview development source**, targeting `v0.7.6`.
+**Preview development source**, targeting `v0.8.0` (next preview candidate `v0.8.0-preview.1`).
 
-This branch extends `v0.7.6-preview.1` with application DI publishing, separate HTTP context views and transport-specific WS/event contexts. These source APIs are not implied to exist in the previously published tag. Read the [current migration guide](docs/migration/v0.7.6.md) and verify the exact version combination you install.
+This branch extends published `v0.7.6` with phase-budgeted graceful shutdown, non-retiring event message rejection handling, consumer poison-message failure handlers with backoff, structured `log/slog` core logging with guaranteed HTTP 5xx and panic error logs, multi-broker destination routing, and unified IoC container resolution for all interceptors (breaking change). These source APIs are not implied to exist in `v0.7.6`. Read the [current migration guide](docs/migration/v0.8.0.md) and verify the exact version combination you install.
 
 Other channels: [RC](https://github.com/NARUBROWN/spine/tree/rc) and [Stable](https://github.com/NARUBROWN/spine/tree/main).
 

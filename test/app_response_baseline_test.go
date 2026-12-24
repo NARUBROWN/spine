@@ -157,9 +157,12 @@ func TestAppIntegration_ResponseStagingBaseline(t *testing.T) {
 					}
 				})
 			}))
-			app.Constructor(func() *responseBaselineController { return &responseBaselineController{state: state} })
+			app.Constructor(
+				func() *responseBaselineController { return &responseBaselineController{state: state} },
+				func() *responseBaselineInterceptor { return &responseBaselineInterceptor{state: state} },
+			)
 			app.Route(http.MethodGet, "/reply", (*responseBaselineController).Reply)
-			app.Interceptor(&responseBaselineInterceptor{state: state})
+			app.Interceptor(&responseBaselineInterceptor{})
 			handler := newHTTPBaselineHandler(t, app, boot.HTTPOptions{})
 			state.recorder = httptest.NewRecorder()
 			handler.ServeHTTP(state.recorder, httptest.NewRequest(http.MethodGet, "/reply", nil))

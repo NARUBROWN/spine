@@ -4,15 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	eventadapter "github.com/NARUBROWN/spine/contract/event"
 	adapter "github.com/NARUBROWN/spine/contract/http"
 	wsadapter "github.com/NARUBROWN/spine/contract/websocket"
-	"github.com/NARUBROWN/spine/core"
 	"github.com/NARUBROWN/spine/internal/configuration"
 	"github.com/NARUBROWN/spine/internal/container"
 	"github.com/NARUBROWN/spine/internal/endpoint"
@@ -48,7 +47,8 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 	var openAPIDocument []byte
 	openAPIResources := map[string]configuration.OpenAPIResource{}
 
-	application := &Application{config: config, closeDone: make(chan struct{})}
+	logger := resolveLogger(config.Logger)
+	application := &Application{config: config, logger: logger, closeDone: make(chan struct{})}
 	ready := false
 	defer func() {
 		if !ready {
@@ -57,14 +57,14 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 			}
 		}
 	}()
-	log.Println("[Bootstrap] Initializing container")
+	logger.Info("initializing container", "component", "bootstrap")
 	// 컨테이너 생성
 	container := container.New()
 
-	log.Printf("[Bootstrap] Registering constructors (%d)", len(config.Constructors))
+	logger.Info("registering constructors", "component", "bootstrap", "count", len(config.Constructors))
 	// 생성자 등록(HTTP/컨슈머 공통)
 	for _, constructor := range config.Constructors {
-		log.Printf("[Bootstrap] Registering constructor: %T", constructor)
+		logger.Info("registering constructor", "component", "bootstrap", "type", fmt.Sprintf("%T", constructor))
 		if err := container.RegisterConstructor(constructor); err != nil {
 			return nil, err
 		}
@@ -83,6 +83,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 		var managed *eventPublish.PlatformPublisher
 		if !isNilHTTPValue(publisher) {
 			managed = eventPublish.NewPlatformPublisher(binding.Factory, publisher, binding.Options.PublisherErrorHistory)
+			managed.SetLogger(logger)
 			application.publishers = append(application.publishers, publisherCloser{name: binding.Name, close: managed.Close})
 		}
 		if err != nil {
@@ -94,7 +95,11 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 		if isNilHTTPValue(publisher) {
 			return nil, fmt.Errorf("%w: %s returned a nil publisher", eventadapter.ErrInvalidAdapter, binding.Name)
 		}
-		eventPublishers = append(eventPublishers, eventPublish.Binding{Name: binding.Name, Publisher: managed})
+		eventPublishers = append(eventPublishers, eventPublish.Binding{
+			Name:         binding.Name,
+			Publisher:    managed,
+			Destinations: resolvePublishDestinations(binding),
+		})
 	}
 
 	publisher, err := eventPublish.NewPublisher(eventPublishers...)
@@ -112,7 +117,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 	}
 
 	if len(config.CustomTransports) > 0 {
-		log.Printf("[Bootstrap] Initializing custom transports (%d)", len(config.CustomTransports))
+		logger.Info("initializing custom transports", "component", "bootstrap", "count", len(config.CustomTransports))
 		facade := &containerFacade{container: container}
 
 		for i, transport := range config.CustomTransports {
@@ -190,10 +195,10 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 				return nil, fmt.Errorf("wildcards are not allowed in the HTTP global prefix")
 			}
 			prefix = strings.TrimSuffix(prefix, "/")
-			log.Printf("[Bootstrap] Applied HTTP global prefix: %s", prefix)
+			logger.Info("applied HTTP global prefix", "component", "bootstrap", "prefix", prefix)
 		}
 
-		log.Printf("[Bootstrap] Configuring HTTP routes (%d routes)", len(config.Routes))
+		logger.Info("configuring HTTP routes", "component", "bootstrap", "count", len(config.Routes))
 		// 라우터 생성 및 라우트 등록
 		router := spineRouter.NewRouter()
 
@@ -207,34 +212,15 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 				return nil, err
 			}
 
-			resolved := make([]core.Interceptor, len(route.Interceptors))
-			for i, interceptor := range route.Interceptors {
+			resolved, err := resolveInterceptors(container, route.Interceptors, false)
+			if err != nil {
+				return nil, fmt.Errorf("[Bootstrap] failed to resolve route interceptors: %w", err)
+			}
+			for _, interceptor := range resolved {
 				interceptorType := reflect.TypeOf(interceptor)
-				if interceptorType == nil {
-					return nil, fmt.Errorf("[Bootstrap] route interceptor[%d] is nil", i)
-				}
-				value := reflect.ValueOf(interceptor)
-
-				// 같은 타입의 인터셉터 로깅은 한 번만 남긴다.
-				logged := loggedRouteInterceptors[interceptorType]
-
-				if interceptorType.Kind() == reflect.Pointer && value.IsNil() {
-					if !logged {
-						log.Printf("[Bootstrap] Created route interceptor %s from the container", interceptorType.Elem().Name())
-						loggedRouteInterceptors[interceptorType] = true
-					}
-
-					inst, err := container.Resolve(interceptorType)
-					if err != nil {
-						return nil, fmt.Errorf("[Bootstrap] failed to create route interceptor: %w", err)
-					}
-					resolved[i] = inst.(core.Interceptor)
-				} else {
-					if !logged {
-						log.Printf("[Bootstrap] Using route interceptor instance: %T", interceptor)
-						loggedRouteInterceptors[interceptorType] = true
-					}
-					resolved[i] = interceptor
+				if !loggedRouteInterceptors[interceptorType] {
+					logger.Info("resolved route interceptor from container", "component", "bootstrap", "interceptor", interceptorType.String())
+					loggedRouteInterceptors[interceptorType] = true
 				}
 			}
 
@@ -243,7 +229,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 			if err != nil {
 				return nil, err
 			}
-			log.Printf("[Bootstrap] Registered HTTP route: (%s) %s", route.Method, fullPath)
+			logger.Info("registered HTTP route", "component", "bootstrap", "method", route.Method, "path", fullPath)
 
 			if err := assertNoAmbiguousRoute(route.Method, fullPath, registeredPathsByMethod[route.Method]); err != nil {
 				return nil, err
@@ -253,21 +239,22 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 			router.Register(route.Method, fullPath, meta)
 		}
 
-		log.Println("[Bootstrap] Warming up controller dependencies")
+		logger.Info("warming up controller dependencies", "component", "bootstrap")
 		// 미리 초기화할 컴포넌트
 		if err := container.WarmUp(router.ControllerTypes()); err != nil {
 			return nil, fmt.Errorf("[Bootstrap] HTTP controller warm-up failed: %w", err)
 		}
 
-		log.Println("[Bootstrap] Building execution pipeline")
+		logger.Info("building execution pipeline", "component", "bootstrap")
 		httpInvoker := invoker.NewInvoker(container)
 		httpPipeline := pipeline.NewPipeline(router, httpInvoker)
+		httpPipeline.SetLogger(logger)
 
-		log.Println("[Bootstrap] Registering argument resolvers")
+		logger.Info("registering argument resolvers", "component", "bootstrap")
 		httpPipeline.AddArgumentResolver(endpoint.Resolvers(config.Validator)...)
 		httpPipeline.AddReturnValueHandler(endpoint.Returns()...)
 
-		log.Println("[Bootstrap] Registering interceptors")
+		logger.Info("registering interceptors", "component", "bootstrap")
 
 		resolvedHTTPInterceptors, err := resolveGlobalInterceptors(container, config)
 		if err != nil {
@@ -280,7 +267,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		log.Println("[Bootstrap] Mounting HTTP adapter")
+		logger.Info("mounting HTTP adapter", "component", "bootstrap")
 
 		// WebSocket 런타임은 업그레이드 이후의 연결과 메시지를 계속 소유합니다.
 		var upgrades []adapter.NetHTTPUpgradeRoute
@@ -295,8 +282,8 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 			if err := container.WarmUp(controllerTypes); err != nil {
 				return nil, fmt.Errorf("[Bootstrap] WebSocket controller warm-up failed: %w", err)
 			}
-			log.Println("[Bootstrap] Configuring WebSocket runtime")
-			log.Printf("[Bootstrap] Configuring WebSocket routes (%d routes)", len(wsRegistrations))
+			logger.Info("configuring WebSocket runtime", "component", "bootstrap")
+			logger.Info("configuring WebSocket routes", "component", "bootstrap", "count", len(wsRegistrations))
 
 			wsAdapter, err := config.WebSocketAdapterFactory.New(ws.AdapterOptions(config.HTTP.WebSocket))
 			if err != nil {
@@ -326,6 +313,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 
 			application.wsRuntime.UseSender(application.wsSender)
 			application.wsRuntime.UseValidator(config.Validator)
+			application.wsRuntime.UseLogger(logger)
 
 			for _, reg := range wsRegistrations {
 				resolved, err := resolveInterceptors(container, reg.Interceptors, false)
@@ -341,7 +329,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 				}
 				reg.Interceptors = resolved
 				reg.UpgradeInterceptors = upgradesForRoute
-				log.Printf("[Bootstrap] Registered WebSocket route: %s", reg.Path)
+				logger.Info("registered WebSocket route", "component", "bootstrap", "path", reg.Path)
 				upgrades = append(upgrades, adapter.NetHTTPUpgradeRoute{
 					Path: reg.Path,
 					Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -400,12 +388,12 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 
 	// 컨슈머 컨트롤러 미리 초기화
 	if config.ConsumerRegistry != nil {
-		log.Println("[Bootstrap] Warming up consumer controller dependencies")
+		logger.Info("warming up consumer controller dependencies", "component", "bootstrap")
 		consumerRegistrations := config.ConsumerRegistry.Registrations()
-		log.Printf("[Bootstrap] Configuring consumer routes (%d routes)", len(consumerRegistrations))
+		logger.Info("configuring consumer routes", "component", "bootstrap", "count", len(consumerRegistrations))
 		var consumerTypes []reflect.Type
 		for _, reg := range consumerRegistrations {
-			log.Printf("[Bootstrap] Registered consumer route: %s", reg.Topic)
+			logger.Info("registered consumer route", "component", "bootstrap", "topic", reg.Topic)
 			consumerTypes = append(consumerTypes, reg.Meta.ControllerType)
 		}
 		if err := container.WarmUp(consumerTypes); err != nil {
@@ -421,6 +409,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 			runtime := consumer.NewRuntime(config.ConsumerRegistry,
 				consumer.NewPlatformFactory(binding.Factory, binding.Options),
 				invoker.NewInvoker(container), config.Validator, binding.Options.ConsumerErrorHistory)
+			runtime.SetLogger(logger)
 			application.consumers = append(application.consumers, consumerRuntime{name: binding.Name, runtime: runtime})
 			if err := runtime.PrepareWithRetry(ctx); err != nil {
 				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
@@ -444,4 +433,16 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 	application.shutdownHooks = hooks
 	ready = true
 	return application, nil
+}
+
+func resolvePublishDestinations(binding EventAdapterBinding) []string {
+	if len(binding.Options.PublishDestinations) > 0 {
+		return slices.Clone(binding.Options.PublishDestinations)
+	}
+	if source, ok := binding.Factory.(eventadapter.DestinationSource); ok {
+		if destinations := source.PublishDestinations(); len(destinations) > 0 {
+			return slices.Clone(destinations)
+		}
+	}
+	return nil
 }

@@ -52,6 +52,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[Demo] invalid CORS configuration: %v", err)
 	}
+	app.Constructor(constructor.Custom(func() *cors.CORSInterceptor { return corsInterceptor }))
 	app.InterceptorFor(boot.InterceptorHTTP, corsInterceptor)
 
 	if err := app.Consumers().Register(

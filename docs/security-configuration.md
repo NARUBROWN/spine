@@ -28,13 +28,13 @@ Spine uses secure transport and bounded runtime defaults. Call `App.Validate` in
 - Alert on `WEBSOCKET_CAPACITY_EXCEEDED`, consumer reconnect exhaustion, and event publish failures.
 - Treat `boot.ConfigError.Issues` codes as stable machine-readable deployment diagnostics; do not parse the human message.
 
-See the [current source migration](migration/v0.7.6.md), [context ownership](guides/contexts.md), and [compilable example](../examples/security-config/main.go).
+See the [current source migration](migration/v0.8.0.md), [context ownership](guides/contexts.md), and [compilable example](../examples/security-config/main.go).
 
 See the [event platform migration guide](migration/event-platforms.md) for App registration and removed boot options. Broker transport settings belong to each platform Config.
 
 ## CORS policy
 
-Register the CORS interceptor globally for HTTP before authentication so it can handle preflight requests. An allowed preflight returns 204; a denied preflight returns 403. Ordinary OPTIONS requests continue to the handler. CORS does not replace server-side authentication or authorization.
+Register the CORS interceptor in `app.Constructor(constructor.Custom(...))` and attach it globally for HTTP before authentication so it can handle preflight requests. An allowed preflight returns 204; a denied preflight returns 403. Ordinary OPTIONS requests continue to the handler. CORS does not replace server-side authentication or authorization.
 
 Set `ExposeHeaders` to expose response headers and `MaxAge` to a pointer to the preflight cache time in seconds. A nil `MaxAge` omits the header, zero emits `0`, and negative values are invalid. `AllowOrigin` is called only when the static origin list does not allow the request and returns `(bool, error)`. Callback errors are returned as request errors. An empty list without a callback allows no origins. A wildcard does not include the `null` origin; allow it explicitly or through the callback. Callbacks must match trusted scheme, host, and port boundaries.
 

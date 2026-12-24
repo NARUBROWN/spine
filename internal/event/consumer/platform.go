@@ -50,6 +50,10 @@ func (f *PlatformFactory) ConsumerRetryPolicy() TransportRetryPolicy {
 	return NewTransportRetryPolicy(p.InitialDelay, p.MaxDelay, p.Multiplier, p.Jitter, p.MaxAttempts)
 }
 
+func (f *PlatformFactory) ConsumerFailureHandler() configuration.ConsumerFailureHandler {
+	return f.options.ConsumerFailureHandler
+}
+
 type platformReader struct {
 	native            eventadapter.Reader
 	topic             string

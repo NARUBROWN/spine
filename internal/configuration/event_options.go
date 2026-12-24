@@ -1,9 +1,52 @@
 package configuration
 
 import (
+	"context"
+	"fmt"
 	"math"
+	"strings"
 	"time"
 )
+
+// ConsumerFailureKind classifies why processing a delivered consumer message failed.
+type ConsumerFailureKind string
+
+const (
+	// ConsumerFailureDecode indicates the message payload could not be decoded into handler parameters.
+	ConsumerFailureDecode ConsumerFailureKind = "decode"
+	// ConsumerFailureValidation indicates DTO validation failed before handler invocation.
+	ConsumerFailureValidation ConsumerFailureKind = "validation"
+	// ConsumerFailureExecution indicates handler invocation or execution returned an error.
+	ConsumerFailureExecution ConsumerFailureKind = "execution"
+	// ConsumerFailurePanic indicates message processing panicked and was recovered by the runtime.
+	ConsumerFailurePanic ConsumerFailureKind = "panic"
+)
+
+// ConsumerFailureAction controls how the consumer runtime settles a failed delivery.
+type ConsumerFailureAction int
+
+const (
+	// ConsumerFailureNack negatively acknowledges the delivery for redelivery (default).
+	ConsumerFailureNack ConsumerFailureAction = iota
+	// ConsumerFailureAck acknowledges the delivery (for example after logging or forwarding to a DLQ)
+	// so the consumer advances past a poison message without rejoining or tight-looping.
+	ConsumerFailureAck
+)
+
+// ConsumerFailure describes a message processing failure passed to ConsumerFailureHandler.
+type ConsumerFailure struct {
+	Topic               string
+	EventName           string
+	Payload             []byte
+	Metadata            map[string]string
+	Kind                ConsumerFailureKind
+	Err                 error
+	ConsecutiveFailures int
+}
+
+// ConsumerFailureHandler inspects a failed consumer delivery and decides whether
+// the runtime should Nack (redeliver) or Ack (quarantine/skip) the message.
+type ConsumerFailureHandler func(ctx context.Context, failure ConsumerFailure) ConsumerFailureAction
 
 // EventOptions는 브로커와 무관한 이벤트 실행 정책입니다.
 type EventOptions struct {
@@ -12,6 +55,45 @@ type EventOptions struct {
 	ConsumerErrorHistory  CleanupErrorHistoryOptions
 	// SettlementTimeout은 처리 결과를 확인하는 Ack/Nack의 최대 대기 시간입니다. 기본값은 5초입니다.
 	SettlementTimeout time.Duration
+	// ConsumerFailureHandler는 메시지 디코드, 검증, 실행, 패닉 실패 시 ACK/NACK 결정을 제어합니다.
+	// nil이면 모든 실패를 NACK 처리합니다.
+	ConsumerFailureHandler ConsumerFailureHandler
+	// PublishDestinations는 이 어댑터로 라우팅할 논리 이벤트 목적지 목록입니다.
+	// 비어 있으면 어댑터가 contract/event.DestinationSource를 구현한 경우 그 목록을 사용하고,
+	// 둘 다 비어 있으면 모든 목적지를 받는 와일드카드로 동작합니다.
+	PublishDestinations []string
+}
+
+// ValidatePublishDestinations validates per-adapter publish destination routing rules.
+func ValidatePublishDestinations(destinations []string, prefix string) []ConfigIssue {
+	var issues []ConfigIssue
+	seen := make(map[string]struct{}, len(destinations))
+	for i, destination := range destinations {
+		itemPath := fmt.Sprintf("%s[%d]", prefix, i)
+		if prefix == "" {
+			itemPath = fmt.Sprintf("[%d]", i)
+		}
+		if strings.TrimSpace(destination) == "" {
+			issues = append(issues, ConfigIssue{
+				Path:    itemPath,
+				Code:    "EVENT_PUBLISH_DESTINATION_INVALID",
+				Message: "Publish destination cannot be empty.",
+				Hint:    "Provide a non-empty logical destination name.",
+			})
+			continue
+		}
+		if _, exists := seen[destination]; exists {
+			issues = append(issues, ConfigIssue{
+				Path:    itemPath,
+				Code:    "EVENT_PUBLISH_DESTINATION_DUPLICATE",
+				Message: fmt.Sprintf("Publish destination %q is listed more than once.", destination),
+				Hint:    "List each logical publish destination only once per adapter.",
+			})
+			continue
+		}
+		seen[destination] = struct{}{}
+	}
+	return issues
 }
 
 const (
